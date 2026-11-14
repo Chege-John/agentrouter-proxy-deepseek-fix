@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 )
@@ -37,9 +39,15 @@ func SummarizeRequest(raw []byte, path, method string) RequestSummary {
 	if mt, ok := body["max_tokens"].(float64); ok {
 		v := int(mt)
 		s.MaxTokens = &v
+	} else if mot, ok := body["max_output_tokens"].(float64); ok {
+		v := int(mot)
+		s.MaxTokens = &v
 	}
 	if msgs, ok := body["messages"].([]any); ok {
 		n := len(msgs)
+		s.MessageCount = &n
+	} else if input, ok := body["input"].([]any); ok {
+		n := len(input)
 		s.MessageCount = &n
 	}
 	return s
@@ -124,6 +132,9 @@ func InjectPrompt(raw []byte, path, prompt string) []byte {
 	if prompt == "" || len(raw) == 0 {
 		return raw
 	}
+	if !strings.HasPrefix(path, "/v1/messages") && !strings.HasPrefix(path, "/v1/chat/completions") {
+		return raw
+	}
 	var body map[string]any
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
 		return raw
@@ -155,21 +166,92 @@ func InjectPrompt(raw []byte, path, prompt string) []byte {
 	}
 	return out
 }
-// SanitizeResponsesBody strips stateful Azure OpenAI identifiers from a
-// `/v1/responses` request body so multi-turn requests do not fail with a 400
-// when AgentRouter load-balances across multiple Azure OpenAI resources:
+
+// CappedToolOutputSeparator separates the head and tail of oversized tool outputs.
+const CappedToolOutputSeparator = "\n...[proxy capped oversized tool output]...\n"
+
+const (
+	maxToolOutputBytes  = 48000
+	toolOutputHeadBytes = 20000
+	toolOutputTailBytes = 12000
+)
+
+// safeSlicePrefix returns the first maxBytes of s, backing up if slicing on a UTF-8 continuation byte.
+func safeSlicePrefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && (s[maxBytes]&0xC0 == 0x80) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+// safeSliceSuffix returns the last maxBytes of s, moving forward if slicing on a UTF-8 continuation byte.
+func safeSliceSuffix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && (s[start]&0xC0 == 0x80) {
+		start++
+	}
+	return s[start:]
+}
+
+// extractToolNames extracts tool names from a top-level "tools" slice,
+// supporting both Responses API ({"name": "..."}) and Chat Completions
+// ({"function": {"name": "..."}}) shapes.
+func extractToolNames(tools any) []string {
+	arr, ok := tools.([]any)
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, ok := m["name"].(string); ok && name != "" {
+			names = append(names, name)
+			continue
+		}
+		if fn, ok := m["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok && name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
+// SanitizeResponsesBody strips stateful Azure OpenAI identifiers and applies
+// prefix-cache-preserving optimizations to `/v1/responses` request bodies before forwarding:
 //  1. Sets `"store": false` at the top level.
 //  2. Deletes `"include"` and `"previous_response_id"` from the top level.
-//  3. Deletes `"reasoning"` from the top level when thinkingMode is `"off"`, or
+//  3. Sets deterministic `"prompt_cache_key"` at top level if not present or empty
+//     (SHA-256 of instructions + tool names in `"tools"`, preserving the key across
+//     mid-session user-message compaction).
+//  4. Deletes `"reasoning"` from the top level when thinkingMode is `"off"`, or
 //     when `"reasoning"` contains `"summary"` or `"effort": "none"`.
-//  4. In `"input"` (when a slice of objects): removes items with `"type" == "reasoning"`,
-//     deletes `"id"` and `"encrypted_content"` from remaining items (preserving `"call_id"`),
-//     deletes `"status"` on `"message"` items, and strips `"id"` from nested `"content"` blocks.
+//  5. In `"input"` (when a slice of objects):
+//     - removes items with `"type" == "reasoning"`
+//     - deletes `"id"` and `"encrypted_content"` from remaining items (preserving `"call_id"`)
+//     - deletes `"status"` on `"message"` items, and strips `"id"` from nested `"content"` blocks
+//     - deterministically caps any `"function_call_output"` item whose `"output"` exceeds
+//     48000 bytes (keeping first 20000 and last 12000 bytes) regardless of index,
+//     preserving left-to-right prefix cache immutability.
 //
 // On non-`/v1/responses` paths, empty body, or JSON parse failure, raw is returned unchanged.
-func SanitizeResponsesBody(raw []byte, path string, thinkingMode ...string) []byte {
+// isResponsesPath reports whether path targets /v1/responses or a sub-route (ignoring query string).
+func isResponsesPath(path string) bool {
 	base := strings.SplitN(path, "?", 2)[0]
-	if (base != "/v1/responses" && !strings.HasPrefix(base, "/v1/responses/")) || len(raw) == 0 {
+	return base == "/v1/responses" || strings.HasPrefix(base, "/v1/responses/")
+}
+
+func SanitizeResponsesBody(raw []byte, path string, thinkingMode ...string) []byte {
+	if !isResponsesPath(path) || len(raw) == 0 {
 		return raw
 	}
 	var body map[string]any
@@ -218,9 +300,28 @@ func SanitizeResponsesBody(raw []byte, path string, thinkingMode ...string) []by
 					}
 				}
 			}
+			// Position-independent ceiling on oversized tool outputs so historical
+			// prefix items never mutate as new turns are appended.
+			if itemType == "function_call_output" {
+				if outStr, ok := obj["output"].(string); ok && len(outStr) > maxToolOutputBytes {
+					obj["output"] = safeSlicePrefix(outStr, toolOutputHeadBytes) + CappedToolOutputSeparator + safeSliceSuffix(outStr, toolOutputTailBytes)
+				}
+			}
 			filtered = append(filtered, obj)
 		}
+
 		body["input"] = filtered
+	}
+
+	// Deterministic prompt_cache_key: if not already present (or empty), compute SHA-256
+	// from instructions + tool names so mid-session user-message compaction preserves routing.
+	pck, _ := body["prompt_cache_key"].(string)
+	if strings.TrimSpace(pck) == "" {
+		instructions, _ := body["instructions"].(string)
+		toolNames := extractToolNames(body["tools"])
+		baseKey := instructions + "\n" + strings.Join(toolNames, ",")
+		h := sha256.Sum256([]byte(baseKey))
+		body["prompt_cache_key"] = "oc_" + hex.EncodeToString(h[:])[:16]
 	}
 
 	out, err := json.Marshal(body)
@@ -229,4 +330,3 @@ func SanitizeResponsesBody(raw []byte, path string, thinkingMode ...string) []by
 	}
 	return out
 }
-

@@ -38,7 +38,7 @@ type Config struct {
 	TargetPort  int    `env:"TARGET_PORT" envDefault:"443"`
 
 	RequestTimeoutMs    int `env:"REQUEST_TIMEOUT_MS" envDefault:"300000"`
-	ResponseTimeoutMs   int `env:"RESPONSE_TIMEOUT_MS" envDefault:"30000"`
+	ResponseTimeoutMs   int `env:"RESPONSE_TIMEOUT_MS" envDefault:"150000"`
 	SSEIdleTimeoutMs    int `env:"SSE_IDLE_TIMEOUT_MS" envDefault:"600000"`
 	SSEChunkTimeoutMs   int `env:"SSE_CHUNK_TIMEOUT_MS" envDefault:"30000"`
 	BodyUploadTimeoutMs int `env:"BODY_UPLOAD_TIMEOUT_MS" envDefault:"60000"`
@@ -198,9 +198,19 @@ func ms(v int) time.Duration { return time.Duration(v) * time.Millisecond }
 // http.Agent, no HTTP/2. That avoids SSE buffering surprises.
 func (c *Config) Transport() *http.Transport {
 	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 10 * time.Second,
+			KeepAliveConfig: net.KeepAliveConfig{
+				Enable:   true,
+				Idle:     15 * time.Second,
+				Interval: 10 * time.Second,
+				Count:    3,
+			},
+		}).DialContext,
 		MaxConnsPerHost:     64,
 		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     180 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second,
 		ForceAttemptHTTP2:   false, // HTTP/1.1, mirroring Node http.Agent
 	}

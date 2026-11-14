@@ -14,15 +14,17 @@ import (
 // analysis, the classifier only tracks what has been seen, so short events
 // and markers split across TCP chunks still count.
 type FrameClassifier struct {
-	carry          string
-	sawDataEvent   bool
-	sawMessageStop bool
-	onMessageStop  func()
-	logDebug       func(format string, args ...any)
-	inputTokens    int
-	outputTokens   int
-	cacheRead      int
-	cacheWrite     int
+	carry           string
+	sawDataEvent    bool
+	sawOutput       bool
+	sawMessageStop  bool
+	onMessageStop   func()
+	logDebug        func(format string, args ...any)
+	inputTokens     int
+	outputTokens    int
+	cacheRead       int
+	cacheWrite      int
+	reasoningTokens int
 }
 
 // NewFrameClassifier returns a classifier with empty carry. The callbacks may
@@ -68,6 +70,23 @@ func (c *FrameClassifier) SawDataEvent() bool {
 	return c.sawDataEvent
 }
 
+// SawOutput reports whether any output/token-carrying data event arrived
+// (ignoring pre-output Responses API lifecycle events like response.created
+// and response.in_progress).
+func (c *FrameClassifier) SawOutput() bool {
+	return c.sawOutput
+}
+
+func responsesEventType(dataStr string) string {
+	var obj struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal([]byte(dataStr), &obj) != nil {
+		return ""
+	}
+	return obj.Type
+}
+
 // SawMessageStop reports whether a terminal marker was seen (`event:
 // message_stop` or `data: [DONE]`), across chunk boundaries.
 func (c *FrameClassifier) SawMessageStop() bool {
@@ -78,7 +97,7 @@ func (c *FrameClassifier) SawMessageStop() bool {
 // carried usage fields (Anthropic message_start/message_delta or OpenAI
 // chunks).
 func (c *FrameClassifier) Usage() Usage {
-	return Usage{Input: c.inputTokens, Output: c.outputTokens, CacheRead: c.cacheRead, CacheWrite: c.cacheWrite}
+	return Usage{Input: c.inputTokens, Output: c.outputTokens, CacheRead: c.cacheRead, CacheWrite: c.cacheWrite, Reasoning: c.reasoningTokens}
 }
 
 func (c *FrameClassifier) classifyBlock(block string) {
@@ -112,15 +131,27 @@ func (c *FrameClassifier) classifyBlock(block string) {
 					c.onMessageStop()
 				}
 			} else if dataStr != "" {
+				evType := responsesEventType(dataStr)
+				if evType == "response.completed" {
+					c.sawMessageStop = true
+					if c.onMessageStop != nil {
+						c.onMessageStop()
+					}
+				}
+				if !c.sawOutput && evType != "response.created" && evType != "response.in_progress" {
+					c.sawOutput = true
+				}
 				c.tokenUsage(dataStr)
 				u := UsageFromFrame([]byte(dataStr))
 				c.inputTokens += u.Input
 				c.outputTokens += u.Output
 				c.cacheRead += u.CacheRead
 				c.cacheWrite += u.CacheWrite
+				c.reasoningTokens += u.Reasoning
 			}
 		} else if strings.HasPrefix(lower, "event:") {
-			if strings.TrimSpace(trimmed[6:]) == "message_stop" {
+			evName := strings.TrimSpace(trimmed[6:])
+			if evName == "message_stop" || evName == "response.completed" {
 				c.sawMessageStop = true
 				if c.onMessageStop != nil {
 					c.onMessageStop()
@@ -145,12 +176,18 @@ func (c *FrameClassifier) tokenUsage(dataStr string) {
 	}
 	input, inputOK := tokenAt(parsed, []string{"message", "usage", "input_tokens"})
 	if !inputOK {
+		input, inputOK = tokenAt(parsed, []string{"response", "usage", "input_tokens"})
+	}
+	if !inputOK {
 		input, inputOK = tokenAt(parsed, []string{"usage", "prompt_tokens"})
 	}
 	if !inputOK {
 		input, inputOK = tokenAt(parsed, []string{"usage", "input_tokens"})
 	}
 	output, outputOK := tokenAt(parsed, []string{"message", "usage", "output_tokens"})
+	if !outputOK {
+		output, outputOK = tokenAt(parsed, []string{"response", "usage", "output_tokens"})
+	}
 	if !outputOK {
 		output, outputOK = tokenAt(parsed, []string{"usage", "completion_tokens"})
 	}

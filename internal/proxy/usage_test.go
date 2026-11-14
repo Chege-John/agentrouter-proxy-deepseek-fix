@@ -34,6 +34,16 @@ func TestUsageFromFrame(t *testing.T) {
 			Usage{Input: 10, Output: 5, CacheRead: 3},
 		},
 		{
+			"openai chunk with reasoning tokens",
+			`{"choices":[{"delta":{"content":"hi"}}],"usage":{"input_tokens":10,"output_tokens":15,"completion_tokens_details":{"reasoning_tokens":8}}}`,
+			Usage{Input: 10, Output: 15, Reasoning: 8},
+		},
+		{
+			"responses api response.completed frame",
+			`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"output_tokens":50,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":20}}}}`,
+			Usage{Input: 100, Output: 50, CacheRead: 40, Reasoning: 20},
+		},
+		{
 			"openai chunk cached only",
 			`{"usage":{"prompt_tokens_details":{"cached_tokens":7}}}`,
 			Usage{CacheRead: 7},
@@ -109,6 +119,11 @@ func TestUsageFromBody(t *testing.T) {
 			"openai input_tokens style",
 			`{"usage":{"input_tokens":3,"output_tokens":2}}`,
 			Usage{Input: 3, Output: 2},
+		},
+		{
+			"responses api body",
+			`{"id":"resp_1","usage":{"input_tokens":120,"output_tokens":45,"input_tokens_details":{"cached_tokens":60},"output_tokens_details":{"reasoning_tokens":15}}}`,
+			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15},
 		},
 		{
 			"no usage",

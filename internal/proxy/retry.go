@@ -6,15 +6,30 @@ import (
 	"time"
 )
 
-// transportErrorKeywords are the message substrings that make an upstream
-// failure retryable when no 5xx status is present (utils.mjs isRetryable).
-// Matching is case-sensitive, as in the Node version.
-var transportErrorKeywords = []string{
+var socketDropKeywords = []string{
 	"socket hang up",
-	"timeout",
 	"ECONNRESET",
 	"ETIMEDOUT",
 	"ENETUNREACH",
+	"wsarecv",
+	"use of closed network connection",
+	"connection reset",
+}
+
+// transportErrorKeywords are the message substrings that make an upstream
+// failure retryable when no 5xx status is present (utils.mjs isRetryable).
+// Matching is case-sensitive, as in the Node version.
+var transportErrorKeywords = append([]string{"timeout"}, socketDropKeywords...)
+
+// IsSocketDropError reports whether msg reflects a dropped TCP/socket error
+// (e.g. wsarecv, closed connection, reset, or hangup) eligible for fresh-connection recovery.
+func IsSocketDropError(msg string) bool {
+	for _, kw := range socketDropKeywords {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsRetryable reports whether an upstream attempt should be retried
@@ -42,20 +57,27 @@ func RetryDelay(attempt int, baseMs int) time.Duration {
 // ResponseTimeout returns the adaptive upstream response timeout
 // (utils.mjs getResponseTimeout): larger request bodies need more upstream
 // processing time. The ladder thresholds are byte-exact equivalents of the
-// Node float comparisons (mb > 5 / 2 / 1 / 0.5).
+// Node float comparisons (mb > 5 / 2 / 1 / 0.5), floored at defaultMs so a
+// higher configured default is never lowered for mid-sized bodies.
 func ResponseTimeout(bodyBytes int, defaultMs int) time.Duration {
+	base := time.Duration(defaultMs) * time.Millisecond
+	var tier time.Duration
 	switch {
 	case bodyBytes > 5<<20:
-		return 300000 * time.Millisecond // 5min for >5MB
+		tier = 300000 * time.Millisecond // 5min for >5MB
 	case bodyBytes > 2<<20:
-		return 180000 * time.Millisecond // 3min for 2-5MB
+		tier = 180000 * time.Millisecond // 3min for 2-5MB
 	case bodyBytes > 1<<20:
-		return 120000 * time.Millisecond // 2min for 1-2MB
+		tier = 120000 * time.Millisecond // 2min for 1-2MB
 	case bodyBytes > 512<<10:
-		return 90000 * time.Millisecond // 90s for 500KB-1MB
+		tier = 90000 * time.Millisecond // 90s for 500KB-1MB
 	default:
-		return time.Duration(defaultMs) * time.Millisecond
+		return base
 	}
+	if base > tier {
+		return base
+	}
+	return tier
 }
 
 // wafBlockMarkers are Alibaba-Cloud-style WAF block-page markers

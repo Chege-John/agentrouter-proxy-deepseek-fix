@@ -583,3 +583,51 @@ func TestPumpSSEClientStallDoesNotWedge(t *testing.T) {
 		t.Error("upstream body was not closed after client write failure")
 	}
 }
+
+// Upstream sends response.completed and then closes abruptly without [DONE]:
+// PumpSSE must suppress the proxy_error frame and abnormal finish tail.
+func TestPumpSSEResponsesCompletedBeforeUnexpectedEOF(t *testing.T) {
+	body := &fakeBody{}
+	body.push("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
+	body.push("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n")
+	body.fail(io.ErrUnexpectedEOF)
+
+	o := Options{IsSSE: true, Format: StreamOpenAI, Log: func(string) {}}
+	got := runPump(t, body, o)
+	if got.res.StatusCode != 502 {
+		t.Errorf("StatusCode = %d, want 502", got.res.StatusCode)
+	}
+	if got.res.Error != "upstream_closed" {
+		t.Errorf("Error = %q, want upstream_closed", got.res.Error)
+	}
+	if strings.Contains(got.out, "proxy_error") {
+		t.Errorf("error frame must be suppressed after response.completed, got %q", got.out)
+	}
+	if strings.Contains(got.out, "proxy-eom") {
+		t.Errorf("abnormal finish must be suppressed after response.completed, got %q", got.out)
+	}
+}
+
+// RetryOnZeroOutput buffers pre-output lifecycle events and suppresses keepalives
+// until real output arrives, so a zero-output drop leaves ResponseWriter untouched.
+func TestPumpSSEBuffersPreOutputUntilFirstOutput(t *testing.T) {
+	body := &fakeBody{}
+	body.push("data: {\"type\":\"response.created\"}\n\n")
+	body.push("data: {\"type\":\"response.in_progress\"}\n\n")
+	body.fail(io.ErrUnexpectedEOF)
+
+	o := Options{
+		IsSSE:             true,
+		Format:            StreamOpenAI,
+		RetryOnZeroOutput: true,
+		KeepaliveInterval: 10 * time.Millisecond,
+		Log:               func(string) {},
+	}
+	got := runPump(t, body, o)
+	if !got.res.CanRetry {
+		t.Errorf("CanRetry = false, want true")
+	}
+	if got.out != "" {
+		t.Errorf("expected zero bytes written to ResponseWriter on zero-output drop, got %q", got.out)
+	}
+}

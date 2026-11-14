@@ -127,4 +127,14 @@ func TestShapeAndFixReasoning(t *testing.T) {
 			t.Errorf("expected first part to be '...', got %q", parts[0])
 		}
 	})
+
+	t.Run("responses path formats items, kb, and key", func(t *testing.T) {
+		pad := strings.Repeat("x", 2048)
+		raw := []byte(fmt.Sprintf(`{"prompt_cache_key":"oc_a1b2c3d4","input":[{"role":"user","content":"%s"},{"role":"assistant","content":"ok"}]}`, pad))
+		got := ShapeAndFixReasoning(raw, "/v1/responses")
+		want := fmt.Sprintf("items=2 kb=%d key=oc_a1b2c3d4", len(raw)/1024)
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	})
 }

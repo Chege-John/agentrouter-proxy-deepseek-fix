@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -98,6 +100,18 @@ func TestSummarizeRequest(t *testing.T) {
 			meth: "POST",
 			want: RequestSummary{Method: "POST", Path: "/v1/messages",
 				BodyBytes: len(`{"messages":"oops"}`), ParseOK: true},
+		},
+		{
+			name: "responses API uses max_output_tokens and input",
+			raw:  `{"model":"gpt-5","stream":true,"max_output_tokens":4096,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}`,
+			path: "/v1/responses",
+			meth: "POST",
+			want: RequestSummary{
+				Method: "POST", Path: "/v1/responses",
+				BodyBytes: len(`{"model":"gpt-5","stream":true,"max_output_tokens":4096,"input":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}`),
+				ParseOK:   true, Model: "gpt-5", Stream: true,
+				MaxTokens: intPtr(4096), MessageCount: intPtr(2),
+			},
 		},
 		{
 			name: "invalid JSON not parsed",
@@ -265,11 +279,11 @@ func TestInjectPrompt(t *testing.T) {
 			t.Errorf("messages should be absent, got %v", got["messages"])
 		}
 	})
-	t.Run("unrelated path unchanged", func(t *testing.T) {
-		raw := []byte(`{"system":"keep","model":"x"}`)
-		got := asMap(t, InjectPrompt(raw, "/health", prompt))
-		if s, _ := got["system"].(string); s != "keep" {
-			t.Errorf("system = %q, want unchanged", s)
+	t.Run("responses path returns original bytes untouched", func(t *testing.T) {
+		raw := []byte(`{"z":1,"a":2,"input":[{"role":"user","content":"hi"}]}`)
+		got := InjectPrompt(raw, "/v1/responses", prompt)
+		if string(got) != string(raw) {
+			t.Errorf("got %q, want exact original bytes %q", got, raw)
 		}
 	})
 	t.Run("anthropic system untouched on chat path", func(t *testing.T) {
@@ -385,5 +399,162 @@ func TestSanitizeResponsesBody(t *testing.T) {
 			t.Errorf("reasoning with effort=none should be deleted, got %v", gotNone["reasoning"])
 		}
 	})
-}
+	t.Run("deterministic prompt_cache_key generation", func(t *testing.T) {
+		req1 := []byte(`{
+			"instructions": "System prompt for testing",
+			"tools": [
+				{"type": "function", "name": "bash"},
+				{"type": "function", "function": {"name": "read_file"}}
+			],
+			"input": [
+				{"type": "message", "role": "user", "content": "Help me refactor this Go code"}
+			]
+		}`)
+		got1 := asMap(t, SanitizeResponsesBody(req1, "/v1/responses"))
+		pck1, ok := got1["prompt_cache_key"].(string)
+		if !ok || !strings.HasPrefix(pck1, "oc_") || len(pck1) != 3+16 {
+			t.Fatalf("expected prompt_cache_key with format oc_<16hex>, got %q", pck1)
+		}
 
+		// Mid-session user-message compaction (first user message replaced by summary)
+		// with same instructions + tools -> identical prompt_cache_key.
+		reqCompacted := []byte(`{
+			"instructions": "System prompt for testing",
+			"tools": [
+				{"type": "function", "name": "bash"},
+				{"type": "function", "function": {"name": "read_file"}}
+			],
+			"input": [
+				{"type": "message", "role": "user", "content": "[Compacted summary of earlier turns]"},
+				{"type": "message", "role": "assistant", "content": "Continuing work"}
+			]
+		}`)
+		gotCompacted := asMap(t, SanitizeResponsesBody(reqCompacted, "/v1/responses"))
+		pckCompacted := gotCompacted["prompt_cache_key"].(string)
+		if pck1 != pckCompacted {
+			t.Errorf("prompt_cache_key changed after user-message compaction: got %q vs %q", pck1, pckCompacted)
+		}
+
+		// Different tools -> different prompt_cache_key.
+		reqDiffTools := []byte(`{
+			"instructions": "System prompt for testing",
+			"tools": [
+				{"type": "function", "name": "bash"}
+			],
+			"input": [
+				{"type": "message", "role": "user", "content": "Help me refactor this Go code"}
+			]
+		}`)
+		gotDiffTools := asMap(t, SanitizeResponsesBody(reqDiffTools, "/v1/responses"))
+		pckDiffTools := gotDiffTools["prompt_cache_key"].(string)
+		if pck1 == pckDiffTools {
+			t.Errorf("prompt_cache_key collided across different tools: %q", pckDiffTools)
+		}
+
+		// Different instructions -> different prompt_cache_key.
+		reqDiffInst := []byte(`{
+			"instructions": "Different system prompt",
+			"tools": [
+				{"type": "function", "name": "bash"},
+				{"type": "function", "function": {"name": "read_file"}}
+			],
+			"input": [
+				{"type": "message", "role": "user", "content": "Help me refactor this Go code"}
+			]
+		}`)
+		gotDiffInst := asMap(t, SanitizeResponsesBody(reqDiffInst, "/v1/responses"))
+		pckDiffInst := gotDiffInst["prompt_cache_key"].(string)
+		if pck1 == pckDiffInst {
+			t.Errorf("prompt_cache_key collided across different instructions: %q", pckDiffInst)
+		}
+
+		// Pre-existing prompt_cache_key must not be overwritten.
+		reqExisting := []byte(`{
+			"prompt_cache_key": "custom_cache_key_123",
+			"instructions": "System prompt",
+			"input": [{"type": "message", "role": "user", "content": "Hi"}]
+		}`)
+		gotExisting := asMap(t, SanitizeResponsesBody(reqExisting, "/v1/responses"))
+		if gotExisting["prompt_cache_key"] != "custom_cache_key_123" {
+			t.Errorf("pre-existing prompt_cache_key was overwritten, got %v", gotExisting["prompt_cache_key"])
+		}
+	})
+	t.Run("position-independent oversized function_call_output capping and prefix immutability", func(t *testing.T) {
+		normalOutput := strings.Repeat("A", 10000)   // <= 48000, must never be compacted regardless of index
+		boundaryOutput := strings.Repeat("B", 48000) // == 48000, must not be compacted
+		oversizedOutput := strings.Repeat("H", 20000) + strings.Repeat("M", 20000) + strings.Repeat("T", 20000)
+		largeUserMsg := strings.Repeat("U", 60000) // user message > 48000 must not be touched
+
+		turn1 := map[string]any{
+			"instructions": "sys",
+			"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "call_0", "output": normalOutput},
+				map[string]any{"type": "function_call_output", "call_id": "call_1", "output": boundaryOutput},
+				map[string]any{"type": "function_call_output", "call_id": "call_2", "output": oversizedOutput},
+				map[string]any{"type": "message", "role": "user", "content": largeUserMsg},
+			},
+		}
+		raw1, _ := json.Marshal(turn1)
+		got1 := asMap(t, SanitizeResponsesBody(raw1, "/v1/responses"))
+		in1 := got1["input"].([]any)
+		if len(in1) != 4 {
+			t.Fatalf("expected 4 items, got %d", len(in1))
+		}
+
+		if in1[0].(map[string]any)["output"] != normalOutput {
+			t.Errorf("10KB tool output should not be compacted")
+		}
+		if in1[1].(map[string]any)["output"] != boundaryOutput {
+			t.Errorf("48000-byte tool output should not be compacted")
+		}
+		out2 := in1[2].(map[string]any)["output"].(string)
+		if !strings.Contains(out2, CappedToolOutputSeparator) {
+			t.Errorf("60KB tool output was not capped on first turn: len=%d", len(out2))
+		}
+		if !strings.HasPrefix(out2, strings.Repeat("H", 20000)) {
+			t.Error("capped tool output head mismatch (expected 20000 bytes)")
+		}
+		if !strings.HasSuffix(out2, strings.Repeat("T", 12000)) {
+			t.Error("capped tool output tail mismatch (expected 12000 bytes)")
+		}
+		if in1[3].(map[string]any)["content"] != largeUserMsg {
+			t.Error("user message > 48000 should not be altered")
+		}
+
+		// Append 10 more turns and verify every earlier item in input is byte-for-byte identical.
+		items2 := append([]any{}, turn1["input"].([]any)...)
+		for i := 0; i < 10; i++ {
+			items2 = append(items2, map[string]any{"type": "message", "role": "assistant", "content": "turn"})
+		}
+		turn2 := map[string]any{"instructions": "sys", "input": items2}
+		raw2, _ := json.Marshal(turn2)
+		got2 := asMap(t, SanitizeResponsesBody(raw2, "/v1/responses"))
+		in2 := got2["input"].([]any)
+		if len(in2) != 14 {
+			t.Fatalf("expected 14 items, got %d", len(in2))
+		}
+		for i := 0; i < 4; i++ {
+			b1, _ := json.Marshal(in1[i])
+			b2, _ := json.Marshal(in2[i])
+			if !bytes.Equal(b1, b2) {
+				t.Errorf("prefix item %d mutated after appending turns:\nbefore: %s\nafter:  %s", i, b1, b2)
+			}
+		}
+
+		// Verify UTF-8 rune boundaries when capping multibyte strings (3-byte runes).
+		utf8Oversized := strings.Repeat("世", 20000) // 60000 bytes
+		rawUTF8, _ := json.Marshal(map[string]any{
+			"input": []any{
+				map[string]any{"type": "function_call_output", "call_id": "call_u", "output": utf8Oversized},
+			},
+		})
+		gotUTF8 := asMap(t, SanitizeResponsesBody(rawUTF8, "/v1/responses"))
+		outUTF8 := gotUTF8["input"].([]any)[0].(map[string]any)["output"].(string)
+		if strings.ContainsRune(outUTF8, '\uFFFD') {
+			t.Error("UTF-8 capping produced replacement character")
+		}
+		if !strings.Contains(outUTF8, CappedToolOutputSeparator) {
+			t.Error("UTF-8 oversized output was not capped")
+		}
+	})
+}

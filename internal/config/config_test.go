@@ -46,8 +46,18 @@ func TestLoadDefaults(t *testing.T) {
 	if c.RequestTimeout() != 300*time.Second {
 		t.Errorf("RequestTimeout = %v, want 5m", c.RequestTimeout())
 	}
+	if c.ResponseTimeout() != 150*time.Second {
+		t.Errorf("ResponseTimeout = %v, want 150s", c.ResponseTimeout())
+	}
 	if c.SSEChunkTimeout() != 30*time.Second {
 		t.Errorf("SSEChunkTimeout = %v, want 30s", c.SSEChunkTimeout())
+	}
+	tr := c.Transport()
+	if tr.IdleConnTimeout < 150*time.Second {
+		t.Errorf("Transport.IdleConnTimeout = %v, want >= 150s", tr.IdleConnTimeout)
+	}
+	if tr.DialContext == nil {
+		t.Error("Transport.DialContext should be configured with KeepAlive")
 	}
 }
 

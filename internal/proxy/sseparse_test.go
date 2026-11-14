@@ -289,3 +289,40 @@ func TestFrameClassifierCarryAcrossManyCalls(t *testing.T) {
 	}
 }
 
+func TestFrameClassifierResponsesCompletedAndUsage(t *testing.T) {
+	t.Run("data response.completed sets SawMessageStop and logs response.usage", func(t *testing.T) {
+		c, rec := newTestClassifier(t)
+		c.Analyze([]byte("data: {\"type\":\"response.created\"}\n\n"))
+		if c.SawOutput() {
+			t.Error("response.created should not mark SawOutput")
+		}
+		if c.SawMessageStop() {
+			t.Error("response.created should not mark SawMessageStop")
+		}
+
+		c.Analyze([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":45}}}\n\n"))
+		if !c.SawOutput() {
+			t.Error("response.completed should mark SawOutput")
+		}
+		if !c.SawMessageStop() {
+			t.Error("response.completed should mark SawMessageStop")
+		}
+		if rec.stopCount != 1 {
+			t.Errorf("onMessageStop called %d times, want 1", rec.stopCount)
+		}
+		if len(rec.logs) != 1 || rec.logs[0] != "TOKEN USAGE: input_tokens=120, output_tokens=45" {
+			t.Errorf("logs = %v, want [TOKEN USAGE: input_tokens=120, output_tokens=45]", rec.logs)
+		}
+	})
+
+	t.Run("event response.completed sets SawMessageStop", func(t *testing.T) {
+		c, rec := newTestClassifier(t)
+		c.Analyze([]byte("event: response.completed\ndata: {}\n\n"))
+		if !c.SawMessageStop() {
+			t.Error("event: response.completed should mark SawMessageStop")
+		}
+		if rec.stopCount != 1 {
+			t.Errorf("onMessageStop called %d times, want 1", rec.stopCount)
+		}
+	})
+}

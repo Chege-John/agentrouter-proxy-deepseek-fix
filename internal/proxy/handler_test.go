@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -752,4 +753,377 @@ func TestHandlerResponsesSanitization(t *testing.T) {
 	if fc["call_id"] != "call_1" {
 		t.Errorf("fc call_id = %v, want call_1", fc["call_id"])
 	}
+}
+
+func TestHandlerResponsesTimeoutFloorAndMaxRetries(t *testing.T) {
+	t.Run("timeout floor enforces >= 150s on /v1/responses when config >= 10s", func(t *testing.T) {
+		cfg := &config.Config{ResponseTimeoutMs: 30000}
+		h, _, _, _, _ := testHandler(cfg)
+		if got := h.responseTimeout("/v1/responses", 1024); got != 150*time.Second {
+			t.Errorf("responseTimeout(/v1/responses, 1KB) with 30s cfg = %v, want 150s", got)
+		}
+		if got := h.responseTimeout("/v1/messages", 1024); got != 30*time.Second {
+			t.Errorf("responseTimeout(/v1/messages, 1KB) with 30s cfg = %v, want 30s", got)
+		}
+		cfgFast := &config.Config{ResponseTimeoutMs: 100}
+		hFast, _, _, _, _ := testHandler(cfgFast)
+		if got := hFast.responseTimeout("/v1/responses", 1024); got != 100*time.Millisecond {
+			t.Errorf("responseTimeout(/v1/responses, 1KB) with 100ms test cfg = %v, want 100ms", got)
+		}
+	})
+
+	t.Run("/v1/responses caps timeout retries at 1 (2 attempts total) even when MaxRetries=2", func(t *testing.T) {
+		var attempts atomic.Int64
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				attempts.Add(1)
+				go func(c net.Conn) { time.Sleep(2 * time.Second); _ = c.Close() }(conn)
+			}
+		}()
+
+		cfg := &config.Config{
+			ListenAddr: "127.0.0.1", TargetProto: "http",
+			TargetHost: "127.0.0.1", TargetPort: ln.Addr().(*net.TCPAddr).Port,
+			RequestTimeoutMs: 300000, ResponseTimeoutMs: 50,
+			SSEIdleTimeoutMs: 600000, SSEChunkTimeoutMs: 30000,
+			BodyUploadTimeoutMs: 60000, SlowResponseMs: 30000,
+			WarmupIntervalMs: 180000, DiscoveryIntervalMs: 600000,
+			MaxRetries: 2, RetryDelayMs: 1, RetryOn5xx: true,
+			StripThinkingTags: true, ModelsCSV: "m1", LogLevel: "info",
+		}
+		h, _, _, _, _ := testHandler(cfg)
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1"}`, nil)
+		if rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("status = %d, want 504", rec.Code)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Errorf("attempts = %d, want 2 (1 initial + 1 retry) for /v1/responses timeout", got)
+		}
+	})
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestHandlerClientCanceledLogsAndNoPenalties(t *testing.T) {
+	t.Run("header wait cancellation logs CLIENT CANCELED with no penalties", func(t *testing.T) {
+		release := make(chan struct{})
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(func() {
+			close(release)
+			up.Close()
+		})
+		addr := up.Listener.Addr().(*net.TCPAddr)
+		cfg := &config.Config{
+			ListenAddr: "127.0.0.1", TargetProto: "http",
+			TargetHost: "127.0.0.1", TargetPort: addr.Port,
+			RequestTimeoutMs: 300000, ResponseTimeoutMs: 30000,
+			SSEIdleTimeoutMs: 600000, SSEChunkTimeoutMs: 30000,
+			BodyUploadTimeoutMs: 60000, SlowResponseMs: 30000,
+			WarmupIntervalMs: 180000, DiscoveryIntervalMs: 600000,
+			MaxRetries: 1, RetryDelayMs: 1, RetryOn5xx: true,
+			ModelsCSV: "m1", LogLevel: "info",
+		}
+		h, _, breaker, health, recorder := testHandler(cfg)
+		var logs syncBuffer
+		h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"m1","input":"hi"}`)))
+		req = req.WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			h.ServeProxy(rec, req)
+			close(done)
+		}()
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeProxy did not return after client cancel")
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "POST /v1/responses <- CLIENT CANCELED (elapsed=") {
+			t.Errorf("expected CLIENT CANCELED log line, got:\n%s", out)
+		}
+		if breaker.ConsecutiveFails() != 0 {
+			t.Errorf("breaker fails = %d, want 0", breaker.ConsecutiveFails())
+		}
+		if !health.IsHealthy("m1") {
+			t.Error("model m1 must stay healthy on client cancel")
+		}
+		if stats := recorder.Snapshot(); len(stats) != 1 || stats[0].Failures != 0 || stats[0].UpstreamErrors != 0 {
+			t.Errorf("stats = %+v, want 0 failures/upstream errors", stats)
+		}
+	})
+
+	t.Run("mid-stream SSE cancellation logs CLIENT CANCELED with wall-clock elapsed and no penalties", func(t *testing.T) {
+		streamRelease := make(chan struct{})
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Delay response headers to verify elapsed includes header wait.
+			time.Sleep(60 * time.Millisecond)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-streamRelease
+		}))
+		t.Cleanup(func() { close(streamRelease) })
+
+		h, _, breaker, health, recorder := testHandler(cfg)
+		var logs syncBuffer
+		h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader([]byte(`{"model":"m1","stream":true,"input":[{"type":"message","role":"user","content":"hi"}]}`)))
+		req = req.WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			h.ServeProxy(rec, req)
+			close(done)
+		}()
+		time.Sleep(90 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("ServeProxy did not return after mid-stream client cancel")
+		}
+
+		out := logs.String()
+		if !strings.Contains(out, "REQ SHAPE items=1 kb=0 key=oc_") {
+			t.Errorf("expected REQ SHAPE items=1 kb=0 key=oc_... log line, got:\n%s", out)
+		}
+		if !strings.Contains(out, "POST /v1/responses <- CLIENT CANCELED (elapsed=") {
+			t.Errorf("expected CLIENT CANCELED log line, got:\n%s", out)
+		}
+		// Verify elapsed includes the 60ms header wait (>= 60ms).
+		if idx := strings.Index(out, "CLIENT CANCELED (elapsed="); idx >= 0 {
+			rest := out[idx+len("CLIENT CANCELED (elapsed="):]
+			if end := strings.Index(rest, "ms)"); end > 0 {
+				var elapsedMs int
+				for _, ch := range rest[:end] {
+					if ch >= '0' && ch <= '9' {
+						elapsedMs = elapsedMs*10 + int(ch-'0')
+					}
+				}
+				if elapsedMs < 60 {
+					t.Errorf("CLIENT CANCELED elapsed=%dms, expected >= 60ms (wall-clock from ServeProxy)", elapsedMs)
+				}
+			}
+		}
+		if breaker.ConsecutiveFails() != 0 {
+			t.Errorf("breaker fails = %d, want 0", breaker.ConsecutiveFails())
+		}
+		if !health.IsHealthy("m1") {
+			t.Error("model m1 must stay healthy on mid-stream client cancel")
+		}
+		if stats := recorder.Snapshot(); len(stats) != 1 || stats[0].Failures != 0 || stats[0].UpstreamErrors != 0 {
+			t.Errorf("stats = %+v, want 0 failures/upstream errors", stats)
+		}
+	})
+}
+
+func TestHandlerCompletionLogsTokenMetrics(t *testing.T) {
+	t.Run("SSE completion logs in, out, cached, and reasoning", func(t *testing.T) {
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":105200,\"output_tokens\":412,\"input_tokens_details\":{\"cached_tokens\":102372},\"output_tokens_details\":{\"reasoning_tokens\":516}}}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		h, _, _, _, _ := testHandler(cfg)
+		var logs syncBuffer
+		h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true,"input":"hi"}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		out := logs.String()
+		wantSub := "in=105200 out=412 cached=102372 reasoning=516"
+		if !strings.Contains(out, wantSub) {
+			t.Errorf("SSE completion log missing %q, got:\n%s", wantSub, out)
+		}
+	})
+
+	t.Run("non-SSE completion logs in, out, cached, and reasoning", func(t *testing.T) {
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"resp_1","usage":{"input_tokens":500,"output_tokens":75,"input_tokens_details":{"cached_tokens":400},"output_tokens_details":{"reasoning_tokens":30}}}`)
+		}))
+		h, _, _, _, _ := testHandler(cfg)
+		var logs syncBuffer
+		h.Log = slog.New(slog.NewTextHandler(&logs, nil))
+
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":false,"input":"hi"}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		out := logs.String()
+		wantSub := "in=500 out=75 cached=400 reasoning=30"
+		if !strings.Contains(out, wantSub) {
+			t.Errorf("non-SSE completion log missing %q, got:\n%s", wantSub, out)
+		}
+	})
+}
+
+func TestHandlerSlowThresholdReasoningAndResponses(t *testing.T) {
+	cfg := &config.Config{SlowResponseMs: 30000}
+	h, _, _, _, _ := testHandler(cfg)
+
+	if got := h.slowThresholdMs("/v1/responses", 0); got != 240000 {
+		t.Errorf("slowThresholdMs(/v1/responses, 0) = %d, want 240000", got)
+	}
+	if got := h.slowThresholdMs("/v1/chat/completions", 1200); got != 240000 {
+		t.Errorf("slowThresholdMs(/v1/chat/completions, 1200) = %d, want 240000", got)
+	}
+	if got := h.slowThresholdMs("/v1/chat/completions", 0); got != 30000 {
+		t.Errorf("slowThresholdMs(/v1/chat/completions, 0) = %d, want 30000", got)
+	}
+
+	// Verify /v1/responses stream under 240s does not degrade model even with 30s default config
+	if 180000 >= h.slowThresholdMs("/v1/responses", 2000) {
+		t.Error("180s reasoning stream should not exceed /v1/responses slow threshold")
+	}
+
+	// Fast test config (<10s) stays unmodified
+	cfgFast := &config.Config{SlowResponseMs: 100}
+	hFast, _, _, _, _ := testHandler(cfgFast)
+	if got := hFast.slowThresholdMs("/v1/responses", 500); got != 100 {
+		t.Errorf("slowThresholdMs with 100ms test config = %d, want 100", got)
+	}
+}
+
+func TestHandlerResponsesFirstByteAndStreamRecovery(t *testing.T) {
+	t.Run("pre-header socket drop retries once on fresh connection without breaker penalty", func(t *testing.T) {
+		var calls atomic.Int64
+		var remoteAddrs [2]string
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idx := calls.Add(1) - 1
+			if idx < 2 {
+				remoteAddrs[idx] = r.RemoteAddr
+			}
+			if idx == 0 {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"resp_ok"}`)
+		}))
+		h, _, breaker, health, _ := testHandler(cfg)
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","input":"hi"}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), `"resp_ok"`) {
+			t.Errorf("body = %q, want resp_ok", rec.Body.String())
+		}
+		if calls.Load() != 2 {
+			t.Errorf("upstream calls = %d, want 2", calls.Load())
+		}
+		if remoteAddrs[0] == remoteAddrs[1] {
+			t.Errorf("expected fresh TCP connection on retry, got same RemoteAddr %q", remoteAddrs[0])
+		}
+		if breaker.ConsecutiveFails() != 0 {
+			t.Errorf("breaker fails = %d, want 0", breaker.ConsecutiveFails())
+		}
+		if !health.IsHealthy("m1") {
+			t.Error("model m1 must remain healthy")
+		}
+	})
+
+	t.Run("mid-stream zero-output drop retries once on fresh connection without error frame", func(t *testing.T) {
+		var calls atomic.Int64
+		var remoteAddrs [2]string
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idx := calls.Add(1) - 1
+			if idx < 2 {
+				remoteAddrs[idx] = r.RemoteAddr
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			fl := w.(http.Flusher)
+			if idx == 0 {
+				// Only pre-output lifecycle event sent, then connection drops abruptly.
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+				fl.Flush()
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			fl.Flush()
+		}))
+		h, _, breaker, health, _ := testHandler(cfg)
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true,"input":"hi"}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, `"type":"proxy_error"`) {
+			t.Errorf("zero-output retry should suppress proxy_error frame, got:\n%s", body)
+		}
+		if strings.Count(body, `"response.created"`) != 1 {
+			t.Errorf("expected exactly 1 response.created event (attempt 0 buffered & discarded), got %d in:\n%s", strings.Count(body, `"response.created"`), body)
+		}
+		if !strings.Contains(body, `"delta":"hello"`) {
+			t.Errorf("missing retried delta in body:\n%s", body)
+		}
+		if calls.Load() != 2 {
+			t.Errorf("upstream calls = %d, want 2", calls.Load())
+		}
+		if remoteAddrs[0] == remoteAddrs[1] {
+			t.Errorf("expected fresh TCP connection on retry, got same RemoteAddr %q", remoteAddrs[0])
+		}
+		if breaker.ConsecutiveFails() != 0 {
+			t.Errorf("breaker fails = %d, want 0", breaker.ConsecutiveFails())
+		}
+		if !health.IsHealthy("m1") {
+			t.Error("model m1 must remain healthy")
+		}
+	})
 }

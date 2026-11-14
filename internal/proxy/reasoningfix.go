@@ -6,16 +6,31 @@ import (
 	"strings"
 )
 
-// ShapeAndFixReasoning returns a compact role summary of a chat-completions
-// request for the REQ SHAPE log line: one tag per message, with assistant
-// reasoning length annotations (+R(len) / +R(nonstr) / -R) and tool-call
-// markers (+T). It never returns message content and never modifies the
-// request body. It returns "" for non-chat paths or an unparseable body.
+// ShapeAndFixReasoning returns a compact summary of a request for the REQ SHAPE
+// log line:
+//   - For `/v1/chat/completions`: one tag per message, with assistant reasoning
+//     length annotations (+R(len) / +R(nonstr) / -R) and tool-call markers (+T).
+//   - For `/v1/responses`: `items=<len(input)> kb=<len(body)/1024> key=<prompt_cache_key>`.
+//
+// It never returns message content and never modifies the request body. It
+// returns "" for other paths or an unparseable body.
 //
 // Historical note: earlier versions rewrote assistant reasoning fields
 // ("reasoning_content" / "Calling tools."). That mutation was removed; the
 // request is now forwarded untouched.
 func ShapeAndFixReasoning(raw []byte, path string) (shape string) {
+	if isResponsesPath(path) {
+		var body map[string]any
+		if json.Unmarshal(raw, &body) != nil || body == nil {
+			return ""
+		}
+		items := 0
+		if input, ok := body["input"].([]any); ok {
+			items = len(input)
+		}
+		key, _ := body["prompt_cache_key"].(string)
+		return fmt.Sprintf("items=%d kb=%d key=%s", items, len(raw)/1024, key)
+	}
 	if !strings.HasPrefix(path, "/v1/chat/completions") {
 		return ""
 	}

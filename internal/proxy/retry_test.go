@@ -30,6 +30,9 @@ func TestIsRetryable(t *testing.T) {
 		{"keyword ECONNRESET", 0, "read ECONNRESET", false, true},
 		{"keyword ETIMEDOUT", 0, "connect ETIMEDOUT", false, true},
 		{"keyword ENETUNREACH", 0, "ENETUNREACH destination", false, true},
+		{"keyword wsarecv", 0, "read tcp 10.218.0.1:1234: wsarecv: A connection attempt failed", false, true},
+		{"keyword closed network conn", 0, "read tcp: use of closed network connection", false, true},
+		{"keyword connection reset", 0, "read: connection reset by peer", false, true},
 		{"case-sensitive keywords", 0, "Socket Hang Up", false, false},
 		{"case-sensitive ECONNRESET", 0, "econnreset", false, false},
 	}
@@ -86,6 +89,9 @@ func TestResponseTimeout(t *testing.T) {
 		{"just over 5MB", 5*1024*1024 + 1, 30000, 300 * time.Second},
 		{"huge body", 100 * 1024 * 1024, 30000, 300 * time.Second},
 		{"custom default", 100, 5000, 5 * time.Second},
+		{"150s default floors mid-size 600KB body", 600 * 1024, 150000, 150 * time.Second},
+		{"150s default floors mid-size 1.5MB body", 1500 * 1024, 150000, 150 * time.Second},
+		{"150s default keeps 3min for >2MB body", 3 * 1024 * 1024, 150000, 180 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
