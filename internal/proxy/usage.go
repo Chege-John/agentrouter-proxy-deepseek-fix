@@ -69,7 +69,8 @@ func UsageFromBody(body []byte) Usage {
 // add accumulates one usage object. Anthropic names the cache fields
 // cache_creation/cache_read_input_tokens; OpenAI uses prompt/completion_tokens
 // with prompt_tokens_details.cached_tokens; OpenAI Responses API uses
-// input_tokens_details.cached_tokens and output_tokens_details.reasoning_tokens.
+// input_tokens_details.cached_tokens and output_tokens_details.reasoning_tokens;
+// DeepSeek uses prompt_cache_hit_tokens.
 // Presence, not value, decides the fallback so a genuine zero is respected.
 func (u *Usage) add(usage map[string]any) {
 	if v, ok := tokenAt(usage, []string{"input_tokens"}); ok {
@@ -84,20 +85,19 @@ func (u *Usage) add(usage map[string]any) {
 	}
 	if v, ok := tokenAt(usage, []string{"cache_read_input_tokens"}); ok {
 		u.CacheRead += intOf(v)
+	} else if v, ok := tokenAt(usage, []string{"prompt_tokens_details", "cached_tokens"}); ok {
+		u.CacheRead += intOf(v)
+	} else if v, ok := tokenAt(usage, []string{"input_tokens_details", "cached_tokens"}); ok {
+		u.CacheRead += intOf(v)
+	} else if v, ok := tokenAt(usage, []string{"prompt_cache_hit_tokens"}); ok {
+		u.CacheRead += intOf(v)
 	}
 	if v, ok := tokenAt(usage, []string{"cache_creation_input_tokens"}); ok {
 		u.CacheWrite += intOf(v)
 	}
-	if v, ok := tokenAt(usage, []string{"prompt_tokens_details", "cached_tokens"}); ok {
-		u.CacheRead += intOf(v)
-	}
-	if v, ok := tokenAt(usage, []string{"input_tokens_details", "cached_tokens"}); ok {
-		u.CacheRead += intOf(v)
-	}
 	if v, ok := tokenAt(usage, []string{"output_tokens_details", "reasoning_tokens"}); ok {
 		u.Reasoning += intOf(v)
-	}
-	if v, ok := tokenAt(usage, []string{"completion_tokens_details", "reasoning_tokens"}); ok {
+	} else if v, ok := tokenAt(usage, []string{"completion_tokens_details", "reasoning_tokens"}); ok {
 		u.Reasoning += intOf(v)
 	}
 }

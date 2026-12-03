@@ -18,6 +18,7 @@ type FrameClassifier struct {
 	sawDataEvent    bool
 	sawOutput       bool
 	sawMessageStop  bool
+	sawReasoning    bool
 	onMessageStop   func()
 	logDebug        func(format string, args ...any)
 	inputTokens     int
@@ -93,6 +94,12 @@ func (c *FrameClassifier) SawMessageStop() bool {
 	return c.sawMessageStop
 }
 
+// SawReasoning reports whether any reasoning tokens or reasoning/thinking
+// stream deltas were observed.
+func (c *FrameClassifier) SawReasoning() bool {
+	return c.sawReasoning
+}
+
 // Usage returns the token totals accumulated from every data frame that
 // carried usage fields (Anthropic message_start/message_delta or OpenAI
 // chunks).
@@ -142,12 +149,28 @@ func (c *FrameClassifier) classifyBlock(block string) {
 					c.sawOutput = true
 				}
 				c.tokenUsage(dataStr)
+				if !c.sawReasoning && hasReasoningDelta(dataStr) {
+					c.sawReasoning = true
+				}
 				u := UsageFromFrame([]byte(dataStr))
-				c.inputTokens += u.Input
-				c.outputTokens += u.Output
-				c.cacheRead += u.CacheRead
-				c.cacheWrite += u.CacheWrite
-				c.reasoningTokens += u.Reasoning
+				if u.Input > c.inputTokens {
+					c.inputTokens = u.Input
+				}
+				if u.Output > c.outputTokens {
+					c.outputTokens = u.Output
+				}
+				if u.CacheRead > c.cacheRead {
+					c.cacheRead = u.CacheRead
+				}
+				if u.CacheWrite > c.cacheWrite {
+					c.cacheWrite = u.CacheWrite
+				}
+				if u.Reasoning > c.reasoningTokens {
+					c.reasoningTokens = u.Reasoning
+				}
+				if u.Reasoning > 0 {
+					c.sawReasoning = true
+				}
 			}
 		} else if strings.HasPrefix(lower, "event:") {
 			evName := strings.TrimSpace(trimmed[6:])
@@ -207,6 +230,48 @@ func (c *FrameClassifier) tokenUsage(dataStr string) {
 	if c.logDebug != nil {
 		c.logDebug("TOKEN USAGE: input_tokens=%s, output_tokens=%s", inputS, outputS)
 	}
+}
+
+// hasReasoningDelta reports whether an SSE data JSON payload carries
+// thinking or reasoning content deltas (OpenAI reasoning_content/reasoning,
+// Anthropic thinking_delta/thinking block, or Responses reasoning events).
+func hasReasoningDelta(dataStr string) bool {
+	var parsed map[string]any
+	if json.Unmarshal([]byte(dataStr), &parsed) != nil || parsed == nil {
+		return false
+	}
+	if t, _ := parsed["type"].(string); t == "thinking_delta" || strings.HasPrefix(t, "response.reasoning") {
+		return true
+	}
+	if delta, ok := parsed["delta"].(map[string]any); ok {
+		if dt, _ := delta["type"].(string); dt == "thinking_delta" {
+			return true
+		}
+	}
+	if cb, ok := parsed["content_block"].(map[string]any); ok {
+		if cbt, _ := cb["type"].(string); cbt == "thinking" {
+			return true
+		}
+	}
+	if choices, ok := parsed["choices"].([]any); ok {
+		for _, ch := range choices {
+			cm, ok := ch.(map[string]any)
+			if !ok {
+				continue
+			}
+			delta, ok := cm["delta"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if rc, ok := delta["reasoning_content"].(string); ok && rc != "" {
+				return true
+			}
+			if r, ok := delta["reasoning"].(string); ok && r != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tokenAt walks a JSON path, treating any missing key or null value (JS

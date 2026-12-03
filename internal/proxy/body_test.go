@@ -272,6 +272,28 @@ func TestInjectPrompt(t *testing.T) {
 			t.Errorf("second message = %v, want the original user message", msgs[1])
 		}
 	})
+	t.Run("chat merges into existing leading string system message", func(t *testing.T) {
+		got := asMap(t, InjectPrompt([]byte(`{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]}`), "/v1/chat/completions", prompt))
+		msgs, ok := got["messages"].([]any)
+		if !ok || len(msgs) != 2 {
+			t.Fatalf("messages = %v, want 2-element array (merged)", got["messages"])
+		}
+		first := msgs[0].(map[string]any)
+		if first["content"] != prompt+"\n\nBe brief." {
+			t.Errorf("merged content = %q, want %q", first["content"], prompt+"\n\nBe brief.")
+		}
+	})
+	t.Run("chat merges into existing leading array system message", func(t *testing.T) {
+		got := asMap(t, InjectPrompt([]byte(`{"messages":[{"role":"system","content":[{"type":"text","text":"Be brief."}]},{"role":"user","content":"hi"}]}`), "/v1/chat/completions", prompt))
+		msgs := got["messages"].([]any)
+		if len(msgs) != 2 {
+			t.Fatalf("messages len = %d, want 2", len(msgs))
+		}
+		parts := msgs[0].(map[string]any)["content"].([]any)
+		if len(parts) != 2 || parts[0].(map[string]any)["text"] != prompt {
+			t.Errorf("merged array content = %v", parts)
+		}
+	})
 	t.Run("chat without messages array unchanged", func(t *testing.T) {
 		raw := []byte(`{"model":"x"}`)
 		got := asMap(t, InjectPrompt(raw, "/v1/chat/completions", prompt))
@@ -555,6 +577,105 @@ func TestSanitizeResponsesBody(t *testing.T) {
 		}
 		if !strings.Contains(outUTF8, CappedToolOutputSeparator) {
 			t.Error("UTF-8 oversized output was not capped")
+		}
+	})
+}
+
+func TestEnsureStreamUsage(t *testing.T) {
+	t.Run("streaming chat completions without stream_options injects include_usage", func(t *testing.T) {
+		raw := []byte(`{"model":"deepseek-v4-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		got := asMap(t, EnsureStreamUsage(raw, "/v1/chat/completions"))
+		so, ok := got["stream_options"].(map[string]any)
+		if !ok || so["include_usage"] != true {
+			t.Errorf("stream_options = %v, want {include_usage:true}", got["stream_options"])
+		}
+	})
+
+	t.Run("streaming chat completions with null stream_options injects include_usage", func(t *testing.T) {
+		raw := []byte(`{"model":"deepseek-v4-flash","stream":true,"stream_options":null}`)
+		got := asMap(t, EnsureStreamUsage(raw, "/v1/chat/completions"))
+		so, ok := got["stream_options"].(map[string]any)
+		if !ok || so["include_usage"] != true {
+			t.Errorf("stream_options = %v, want {include_usage:true}", got["stream_options"])
+		}
+	})
+
+	t.Run("existing stream_options left untouched", func(t *testing.T) {
+		raw := []byte(`{"model":"deepseek-v4-flash","stream":true,"stream_options":{"include_usage":false}}`)
+		if got := EnsureStreamUsage(raw, "/v1/chat/completions"); string(got) != string(raw) {
+			t.Errorf("got %s, want untouched %s", got, raw)
+		}
+	})
+
+	t.Run("non-streaming chat completions left untouched", func(t *testing.T) {
+		raw := []byte(`{"model":"deepseek-v4-flash","stream":false}`)
+		if got := EnsureStreamUsage(raw, "/v1/chat/completions"); string(got) != string(raw) {
+			t.Errorf("got %s, want untouched %s", got, raw)
+		}
+	})
+
+	t.Run("non-chat paths left untouched", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-opus-5","stream":true}`)
+		for _, p := range []string{"/v1/messages", "/v1/responses"} {
+			if got := EnsureStreamUsage(raw, p); string(got) != string(raw) {
+				t.Errorf("%s: got %s, want untouched", p, got)
+			}
+		}
+	})
+
+	t.Run("empty or invalid json left untouched", func(t *testing.T) {
+		if got := EnsureStreamUsage(nil, "/v1/chat/completions"); got != nil {
+			t.Errorf("got %v, want nil", got)
+		}
+		raw := []byte(`{bad`)
+		if got := EnsureStreamUsage(raw, "/v1/chat/completions"); string(got) != string(raw) {
+			t.Errorf("got %s, want untouched", got)
+		}
+	})
+}
+
+func TestSanitizeChatBody(t *testing.T) {
+	t.Run("caps oversized role tool content deterministically", func(t *testing.T) {
+		bigTool := strings.Repeat("H", 25000) + strings.Repeat("M", 15000) + strings.Repeat("T", 15000) // 55000 bytes
+		bigUser := strings.Repeat("U", 60000)
+		raw, _ := json.Marshal(map[string]any{
+			"model": "deepseek-v4-flash",
+			"messages": []any{
+				map[string]any{"role": "user", "content": bigUser},
+				map[string]any{"role": "tool", "tool_call_id": "c1", "content": bigTool},
+			},
+		})
+		got := asMap(t, SanitizeChatBody(raw, "/v1/chat/completions", 48000))
+		msgs := got["messages"].([]any)
+		if msgs[0].(map[string]any)["content"] != bigUser {
+			t.Error("non-tool user message must not be capped")
+		}
+		toolOut := msgs[1].(map[string]any)["content"].(string)
+		if !strings.Contains(toolOut, CappedToolOutputSeparator) {
+			t.Error("oversized tool output missing separator")
+		}
+		if !strings.HasPrefix(toolOut, strings.Repeat("H", 20000)) {
+			t.Error("tool output head mismatch")
+		}
+		if !strings.HasSuffix(toolOut, strings.Repeat("T", 12000)) {
+			t.Error("tool output tail mismatch")
+		}
+	})
+
+	t.Run("small tool output returns exact original bytes", func(t *testing.T) {
+		raw := []byte(`{"model":"m1","messages":[{"role":"tool","content":"short"}]}`)
+		if got := SanitizeChatBody(raw, "/v1/chat/completions", 48000); string(got) != string(raw) {
+			t.Errorf("got %s, want exact original bytes", got)
+		}
+	})
+
+	t.Run("disabled when maxToolBytes <= 0 or non-chat path", func(t *testing.T) {
+		raw := []byte(`{"messages":[{"role":"tool","content":"` + strings.Repeat("x", 100) + `"}]}`)
+		if got := SanitizeChatBody(raw, "/v1/chat/completions", 0); string(got) != string(raw) {
+			t.Error("maxToolBytes=0 must disable capping")
+		}
+		if got := SanitizeChatBody(raw, "/v1/messages", 10); string(got) != string(raw) {
+			t.Error("non-chat path must be untouched")
 		}
 	})
 }

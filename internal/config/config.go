@@ -48,8 +48,9 @@ type Config struct {
 	MaxRetries          int `env:"MAX_RETRIES" envDefault:"2"`
 	RetryDelayMs        int `env:"RETRY_DELAY_MS" envDefault:"1000"`
 
-	RetryOn5xx        bool `env:"RETRY_ON_5XX" envDefault:"false"`
-	StripThinkingTags bool `env:"STRIP_THINKING_TAGS" envDefault:"true"`
+	RetryOn5xx             bool `env:"RETRY_ON_5XX" envDefault:"false"`
+	StripThinkingTags      bool `env:"STRIP_THINKING_TAGS" envDefault:"true"`
+	MaxChatToolOutputBytes int  `env:"MAX_CHAT_TOOL_OUTPUT_BYTES" envDefault:"48000"`
 	// Dump400 writes the upstream request and response to ./debug when a 400
 	// says reasoning must be passed back. Bodies stay on disk; they are never
 	// logged. Default off.
@@ -108,6 +109,7 @@ func (c *Config) Validate() error {
 		{"DISCOVERY_INTERVAL_MS", "positive integer (ms)", c.DiscoveryIntervalMs, func() bool { return c.DiscoveryIntervalMs > 0 }},
 		{"MAX_RETRIES", "integer >= 0", c.MaxRetries, func() bool { return c.MaxRetries >= 0 }},
 		{"RETRY_DELAY_MS", "integer >= 0 (ms)", c.RetryDelayMs, func() bool { return c.RetryDelayMs >= 0 }},
+		{"MAX_CHAT_TOOL_OUTPUT_BYTES", "integer >= 0 (bytes)", c.MaxChatToolOutputBytes, func() bool { return c.MaxChatToolOutputBytes >= 0 }},
 		{"TARGET_PROTOCOL", "\"http\" or \"https\"", c.TargetProto, func() bool { return c.TargetProto == "http" || c.TargetProto == "https" }},
 		{"LISTEN_ADDRESS", "non-empty IP/hostname", c.ListenAddr, func() bool { return c.ListenAddr != "" }},
 		{"EXPOSURE_MODE", "\"auto\", \"pooled\" or \"bridge\"", c.ExposureMode, func() bool {

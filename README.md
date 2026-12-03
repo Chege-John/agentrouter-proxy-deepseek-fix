@@ -133,7 +133,8 @@ in the proxy — the proxy forwards it untouched.
 | **Reasoning 400 fallback** | Retries DeepSeek "must be passed back" 400s before any bytes reach the client, then retries with thinking disabled (`THINKING_MODE`) |
 | **Model-aware headers** | Sends Anthropic headers for `/v1/messages`, generic headers for `/v1/chat/completions`; header set is profile-aware |
 | **Auto model health** | Removes failing models from `/v1/models` so 9Router can fall back right away |
-| **Model recovery** | Background probe every 60s with spoof headers and WAF cookie |
+| **Model recovery** | Background probe every 60s with spoof headers and WAF cookie; manual Unlock / Reset Circuit in dashboard |
+| **Token & cache diagnostics** | Auto-enables `stream_options.include_usage`, parses DeepSeek `prompt_cache_hit_tokens`, caps oversized tool outputs (`MAX_CHAT_TOOL_OUTPUT_BYTES`), forwards session-affinity headers, and shows cache hit %, reasoning tokens, and cost estimates in Logs |
 | **Prompt injection** | By default the proxy **adds a system instruction to every request** (see [Prompt injection](#prompt-injection)). `INJECT_SYSTEM_PROMPT` overrides it, empty disables it |
 | **Model discovery** | Optional dynamic model list via `AR_API_KEY` |
 | **Bounded bodies** | 20MB limit gives clean `413`, stalled uploads give `408` |
@@ -182,7 +183,7 @@ All values have defaults. Copy `.env.example` to `.env` only if you need to chan
 | `SLOW_RESPONSE_MS` | `30000` | Mark model degraded after slow successful streams |
 | `LOG_LEVEL` | `info` | Log verbosity: `debug` or `info` |
 | `REQUEST_TIMEOUT_MS` | `300000` | Parsed but currently unused; upstream is guarded by `RESPONSE_TIMEOUT_MS` + SSE watchdogs |
-| `RESPONSE_TIMEOUT_MS` | `30000` | Wait for upstream response headers before 504 or retry |
+| `RESPONSE_TIMEOUT_MS` | `150000` | Wait for upstream response headers before 504 or retry |
 | `SSE_IDLE_TIMEOUT_MS` | `600000` | Kill stream after no SSE events (dead upstream). OpenAI-format upstreams send no liveness pings, so a genuinely silent reasoning pause near this timeout will be cut. Raise it for long-thinking OpenAI models |
 | `SSE_CHUNK_TIMEOUT_MS` | `30000` | Stall watchdog. Reports slow streams and keeps the connection alive |
 | `BODY_UPLOAD_TIMEOUT_MS` | `60000` | Reject stalled uploads with 408 |
@@ -190,6 +191,7 @@ All values have defaults. Copy `.env.example` to `.env` only if you need to chan
 | `RETRY_DELAY_MS` | `1000` | Base backoff delay. Actual delay is `RETRY_DELAY_MS × 2^attempt` |
 | `RETRY_ON_5XX` | `false` | Also retry on 5xx responses (warning: causes double token billing) |
 | `STRIP_THINKING_TAGS` | `true` | Remove `<think>...</think>` from OpenAI-format SSE text. Anthropic thinking blocks pass through |
+| `MAX_CHAT_TOOL_OUTPUT_BYTES` | `48000` | Deterministically cap oversized `role:"tool"` outputs on `/v1/chat/completions` (head + tail, `0` disables) |
 | `THINKING_MODE` | `auto` | DeepSeek reasoning-400 handling: `auto` (retry, then disable thinking), `on` (retry only, never disable), `off` (always send `thinking: disabled` for DeepSeek). See [Reasoning 400 fallback](#reasoning-400-fallback) |
 | `DUMP_400` | `false` | **Debug only.** On a `must be passed back` 400, save the request body, response, and previous success under `./debug/`. **Those files contain the user's prompts and code. Never share or commit them.** `debug/` is gitignored |
 | `DISABLE_BREAKER` | `false` | Bypass the circuit breaker entirely. **Env only** — no request header can disable it. For testing only, do not run this in production |
@@ -204,15 +206,17 @@ The proxy serves a minimal embedded admin dashboard at the root URL
 (`http://localhost:8318/`). It works on desktop and mobile, needs no build
 step, and exposes:
 
-- **Overview**: upstream health, WAF cookie, circuit breaker, active streams
+- **Overview**: upstream health, WAF cookie, circuit breaker (with **Reset Circuit** button), active streams
   and model counts.
-- **Models**: the current model list with metadata.
+- **Models**: the current healthy model list plus **Locked Models (Cooldown)** with per-model **Unlock** and **Unlock All** controls.
 - **Client Generator**: ready-to-use client configs in several formats
   (OpenAI curl/Python/Node, Anthropic Claude Code env, 9Router provider JSON,
   opencode JSON, Codex TOML) in `pooled` mode (one endpoint and key for all
   models) or `bridge` mode (one config block per model). The default
   `auto` mode keeps per-request format auto-detection active.
-- **Logs**: request log with token usage (in/out, cache) and error log, with
+- **Logs**: session summary bar (requests/retries, cache hit %, reasoning tokens,
+  estimated uncached vs net cost) plus per-request log (`Req KB`, `Tokens in`,
+  `Cached`, `Tokens out`, `Reasoning`, `Attempts`, `Duration`, `Error`) with
   All/Errors filter and live refresh.
 - **Check-in**: run the AgentRouter daily check-in from the UI and see the
   last run output. Requires `CHECKIN_WORKDIR` pointing at the
@@ -221,8 +225,9 @@ step, and exposes:
   runtime and optionally set the proxy auth token for the browser session.
 
 Dashboard API endpoints (`/api/status`, `/api/config`, `/api/mode`,
-`/api/logs`, `/api/checkin/status`, `/api/checkin/run`) require the proxy auth
-token (Bearer or `X-Proxy-Token`) when `PROXY_AUTH_TOKEN` is set.
+`/api/logs`, `/api/breaker/reset`, `/api/models/unlock`, `/api/checkin/status`,
+`/api/checkin/run`) require the proxy auth token (Bearer or `X-Proxy-Token`) when
+`PROXY_AUTH_TOKEN` is set.
 
 ## Behavior notes
 
@@ -318,8 +323,8 @@ bypass header, and an open breaker would reject replays with `503`.
 
 **Your prompts are modified.** Unless you disable it, the proxy adds an
 instruction that you did not write to every request. For `/v1/messages` it is
-merged into the `system` field; for `/v1/chat/completions` it is prepended as a
-`system` message.
+merged into the `system` field; for `/v1/chat/completions` it is merged into an
+existing leading `system` message (or prepended as one if absent).
 
 The default text (`DefaultInjectSystemPrompt` in `internal/config`, injected
 when `INJECT_SYSTEM_PROMPT` is unset) is, verbatim:
@@ -390,7 +395,7 @@ cmd/proxy/main.go: thin entry, config validation, signal shutdown, -healthcheck 
 ├── internal/proxy: handler (retry loop), SSE pump, pure helpers (think-strip, frame parser)
 ├── internal/server: routing, schedulers, graceful shutdown
 ├── testutil/mockupstream: scripted mock upstream for tests
-└── e2e: 82 tests (75 proxy + 7 issue-regression, all passing)
+└── e2e: 83 tests (76 proxy + 7 issue-regression, all passing)
 ```
 
 ---
@@ -400,13 +405,13 @@ cmd/proxy/main.go: thin entry, config validation, signal shutdown, -healthcheck 
 > Runtime is zero-dependency. Dev tooling: Go 1.26+, golangci-lint (optional).
 
 ```bash
-# Everything (284 test funcs: 202 unit/tooling + 82 E2E, all packages)
+# Everything (306 test funcs: 223 unit/tooling + 83 E2E, all packages)
 go test ./...
 
 # Fast unit tests (pure core + pump + handler)
 go test ./internal/...
 
-# E2E: in-process proxy + mock upstream (82 tests)
+# E2E: in-process proxy + mock upstream (83 tests)
 go test ./e2e/
 
 # Issue-verification regression tests (7 tests)

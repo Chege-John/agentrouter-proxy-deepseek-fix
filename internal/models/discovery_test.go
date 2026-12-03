@@ -205,6 +205,38 @@ func TestDiscoveryFallsBackOnNetworkError(t *testing.T) {
 	}
 }
 
+func TestDiscoverySetRequestAuthAndProto(t *testing.T) {
+	var gotUA, gotCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotCookie = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"m1"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	host, port := splitHostPort(t, srv.URL)
+
+	d := NewDiscovery([]string{"static-1"})
+	d.SetTargetProto("http")
+	d.SetRequestAuth(
+		func() map[string]string { return map[string]string{"User-Agent": "opencode/1.18.25"} },
+		func() string { return "acw_tc=abc" },
+	)
+	d.Fetch(context.Background(), srv.Client(), host, port, "k")
+	if d.Source() != "dynamic" {
+		t.Fatalf("Source() = %q, want dynamic", d.Source())
+	}
+	if gotUA != "opencode/1.18.25" {
+		t.Errorf("User-Agent = %q, want opencode/1.18.25", gotUA)
+	}
+	if gotCookie != "acw_tc=abc" {
+		t.Errorf("Cookie = %q, want acw_tc=abc", gotCookie)
+	}
+	if got := upstreamURL("http", "example.com", 443, "/v1/models"); got != "http://example.com:443/v1/models" {
+		t.Errorf("upstreamURL(http, 443) = %q", got)
+	}
+}
+
 func splitHostPort(t *testing.T, u string) (string, int) {
 	t.Helper()
 	host, portStr, err := net.SplitHostPort(stripScheme(u))

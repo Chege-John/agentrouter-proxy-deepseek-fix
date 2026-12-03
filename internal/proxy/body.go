@@ -155,11 +155,62 @@ func InjectPrompt(raw []byte, path, prompt string) []byte {
 	}
 	if strings.HasPrefix(path, "/v1/chat/completions") {
 		if msgs, ok := body["messages"].([]any); ok {
-			body["messages"] = append([]any{
-				map[string]any{"role": "system", "content": prompt},
-			}, msgs...)
+			merged := false
+			if len(msgs) > 0 {
+				if first, ok := msgs[0].(map[string]any); ok {
+					if role, _ := first["role"].(string); role == "system" {
+						switch c := first["content"].(type) {
+						case string:
+							if c == "" {
+								first["content"] = prompt
+							} else {
+								first["content"] = prompt + "\n\n" + c
+							}
+						case []any:
+							first["content"] = append([]any{
+								map[string]any{"type": "text", "text": prompt},
+							}, c...)
+						default:
+							first["content"] = prompt
+						}
+						merged = true
+					}
+				}
+			}
+			if !merged {
+				body["messages"] = append([]any{
+					map[string]any{"role": "system", "content": prompt},
+				}, msgs...)
+			}
 		}
 	}
+	out, err := json.Marshal(body)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// EnsureStreamUsage sets "stream_options":{"include_usage":true} on streaming
+// /v1/chat/completions requests when stream_options is absent or null, so
+// upstream gateways emit token and cache usage in the final SSE chunk.
+// Clients that explicitly supply stream_options are left untouched.
+func EnsureStreamUsage(raw []byte, path string) []byte {
+	if !strings.HasPrefix(path, "/v1/chat/completions") || len(raw) == 0 {
+		return raw
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return raw
+	}
+	stream, ok := body["stream"].(bool)
+	if !ok || !stream {
+		return raw
+	}
+	if existing, has := body["stream_options"]; has && existing != nil {
+		return raw
+	}
+	body["stream_options"] = map[string]any{"include_usage": true}
 	out, err := json.Marshal(body)
 	if err != nil {
 		return raw
@@ -324,6 +375,58 @@ func SanitizeResponsesBody(raw []byte, path string, thinkingMode ...string) []by
 		body["prompt_cache_key"] = "oc_" + hex.EncodeToString(h[:])[:16]
 	}
 
+	out, err := json.Marshal(body)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// SanitizeChatBody deterministically caps oversized role:"tool" message
+// contents on /v1/chat/completions (keeping head + tail) so historical turns
+// stay bounded and prefix-cache immutable. Returns raw untouched if no tool
+// message exceeds maxToolBytes, maxToolBytes <= 0, or on non-chat paths.
+func SanitizeChatBody(raw []byte, path string, maxToolBytes int) []byte {
+	if !strings.HasPrefix(path, "/v1/chat/completions") || maxToolBytes <= 0 || len(raw) == 0 {
+		return raw
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return raw
+	}
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return raw
+	}
+	headBytes, tailBytes := toolOutputHeadBytes, toolOutputTailBytes
+	if maxToolBytes != maxToolOutputBytes {
+		headBytes = maxToolBytes / 2
+		tailBytes = maxToolBytes / 4
+	}
+	changed := false
+	for _, item := range msgs {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role != "tool" {
+			continue
+		}
+		content, ok := mm["content"].(string)
+		if !ok || len(content) <= maxToolBytes {
+			continue
+		}
+		if headBytes+tailBytes+len(CappedToolOutputSeparator) >= maxToolBytes {
+			mm["content"] = safeSlicePrefix(content, maxToolBytes)
+		} else {
+			mm["content"] = safeSlicePrefix(content, headBytes) + CappedToolOutputSeparator + safeSliceSuffix(content, tailBytes)
+		}
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
 	out, err := json.Marshal(body)
 	if err != nil {
 		return raw

@@ -17,6 +17,7 @@ import (
 
 	"github.com/trefeon/agentrouter-spoof-proxy/internal/auth"
 	"github.com/trefeon/agentrouter-spoof-proxy/internal/config"
+	"github.com/trefeon/agentrouter-spoof-proxy/internal/logstore"
 	"github.com/trefeon/agentrouter-spoof-proxy/internal/models"
 	"github.com/trefeon/agentrouter-spoof-proxy/internal/resilience"
 )
@@ -1001,6 +1002,30 @@ func TestHandlerCompletionLogsTokenMetrics(t *testing.T) {
 			t.Errorf("non-SSE completion log missing %q, got:\n%s", wantSub, out)
 		}
 	})
+
+	t.Run("logstore records Reasoning, ReqBytes, Attempts, CacheRead, and CacheWrite", func(t *testing.T) {
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"prompt_cache_hit_tokens\":800,\"completion_tokens_details\":{\"reasoning_tokens\":50}}}\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		}))
+		h, _, _, _, _ := testHandler(cfg)
+		h.Logs = logstore.NewStore(10)
+
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/chat/completions", `{"model":"deepseek-v4-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		entries := h.Logs.List()
+		if len(entries) != 1 {
+			t.Fatalf("logstore len = %d, want 1", len(entries))
+		}
+		e := entries[0]
+		if e.TokensIn != 1000 || e.TokensOut != 200 || e.CacheRead != 800 || e.Reasoning != 50 || e.Attempts != 1 || e.ReqBytes <= 0 {
+			t.Errorf("logstore entry = %+v, want TokensIn=1000 TokensOut=200 CacheRead=800 Reasoning=50 Attempts=1 ReqBytes>0", e)
+		}
+	})
 }
 
 func TestHandlerSlowThresholdReasoningAndResponses(t *testing.T) {
@@ -1027,6 +1052,38 @@ func TestHandlerSlowThresholdReasoningAndResponses(t *testing.T) {
 	hFast, _, _, _, _ := testHandler(cfgFast)
 	if got := hFast.slowThresholdMs("/v1/responses", 500); got != 100 {
 		t.Errorf("slowThresholdMs with 100ms test config = %d, want 100", got)
+	}
+	if got := h.slowThresholdFor("/v1/chat/completions", 0, true); got != 240000 {
+		t.Errorf("slowThresholdFor(/v1/chat/completions, 0, true) = %d, want 240000", got)
+	}
+}
+
+func TestHandlerSessionAffinityHeadersForwarded(t *testing.T) {
+	var gotSession, gotConv, gotCustom string
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSession = r.Header.Get("X-Session-Id")
+		gotConv = r.Header.Get("Conversation-Id")
+		gotCustom = r.Header.Get("X-Custom-Secret")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	h, _, _, _, _ := testHandler(cfg)
+	rec := proxyRequest(t, h, http.MethodPost, "/v1/chat/completions", `{"model":"m1","messages":[]}`, map[string]string{
+		"X-Session-Id":    "sess-123",
+		"Conversation-Id": "conv-456",
+		"X-Custom-Secret": "nope",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if gotSession != "sess-123" {
+		t.Errorf("X-Session-Id = %q, want sess-123", gotSession)
+	}
+	if gotConv != "conv-456" {
+		t.Errorf("Conversation-Id = %q, want conv-456", gotConv)
+	}
+	if gotCustom != "" {
+		t.Errorf("X-Custom-Secret leaked upstream: %q", gotCustom)
 	}
 }
 

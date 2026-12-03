@@ -59,3 +59,9 @@ func (b *Breaker) RecordFailure() {
 func (b *Breaker) ConsecutiveFails() int64 {
 	return b.consecutiveFails.Load()
 }
+
+// Reset clears any open circuit cooldown and resets the consecutive failure count.
+func (b *Breaker) Reset() {
+	b.consecutiveFails.Store(0)
+	b.openUntilMs.Store(0)
+}

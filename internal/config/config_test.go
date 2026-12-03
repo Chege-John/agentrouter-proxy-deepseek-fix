@@ -37,6 +37,9 @@ func TestLoadDefaults(t *testing.T) {
 	if !c.StripThinkingTags {
 		t.Error("StripThinkingTags default should be true")
 	}
+	if c.MaxChatToolOutputBytes != 48000 {
+		t.Errorf("MaxChatToolOutputBytes = %d, want 48000", c.MaxChatToolOutputBytes)
+	}
 	if c.Dump400 {
 		t.Error("Dump400 default should be false")
 	}
@@ -70,6 +73,7 @@ func TestLoadExplicit(t *testing.T) {
 	t.Setenv("MAX_RETRIES", "5")
 	t.Setenv("RETRY_ON_5XX", "true")
 	t.Setenv("STRIP_THINKING_TAGS", "false")
+	t.Setenv("MAX_CHAT_TOOL_OUTPUT_BYTES", "0")
 	t.Setenv("DUMP_400", "1")
 	t.Setenv("AR_API_KEY", "sk-test-key")
 	t.Setenv("PROXY_AUTH_TOKEN", "secret")
@@ -89,6 +93,9 @@ func TestLoadExplicit(t *testing.T) {
 	}
 	if c.StripThinkingTags {
 		t.Error("StripThinkingTags should be false")
+	}
+	if c.MaxChatToolOutputBytes != 0 {
+		t.Errorf("MaxChatToolOutputBytes = %d, want 0", c.MaxChatToolOutputBytes)
 	}
 	if !c.Dump400 {
 		t.Error("Dump400 should be true")

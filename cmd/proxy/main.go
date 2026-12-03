@@ -83,10 +83,23 @@ func main() {
 	}
 }
 
+// healthcheckHost normalizes wildcard bind addresses to a loopback address
+// that can be dialed locally on Windows and Linux.
+func healthcheckHost(listenAddr string) string {
+	switch listenAddr {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return listenAddr
+	}
+}
+
 // runHealthcheck GETs local /health and returns 0 on 200, 1 otherwise.
 // Used by Docker HEALTHCHECK.
 func runHealthcheck(cfg *config.Config) int {
-	url := fmt.Sprintf("http://%s/health", net.JoinHostPort(cfg.ListenAddr, strconv.Itoa(cfg.ListenPort)))
+	url := fmt.Sprintf("http://%s/health", net.JoinHostPort(healthcheckHost(cfg.ListenAddr), strconv.Itoa(cfg.ListenPort)))
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {

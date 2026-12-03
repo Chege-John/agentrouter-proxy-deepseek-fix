@@ -88,6 +88,15 @@ func (h *Handler) logEntry(e logstore.Entry) {
 	}
 }
 
+// sessionAffinityHeaders are benign client routing headers forwarded upstream
+// so load-balanced backends can preserve KV prefix cache affinity within a session.
+var sessionAffinityHeaders = []string{
+	"X-Session-Id",
+	"Session-Id",
+	"Conversation-Id",
+	"X-Conversation-Id",
+}
+
 // ServeProxy handles one client request: body buffering with 413/408
 // rejection, model/stream summarization, header spoofing, the retry loop with
 // WAF/5xx/transport retries, and SSE streaming via PumpSSE.
@@ -101,7 +110,7 @@ func (h *Handler) ServeProxy(w http.ResponseWriter, r *http.Request) {
 	// Early Content-Length check: reject before buffering any bytes.
 	if r.ContentLength > MaxBodySize {
 		h.Log.Info(fmt.Sprintf("%s %s -> REJECTED 413 (payload_too_large)", method, rawPath))
-		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Format: string(streamFormat), Status: http.StatusRequestEntityTooLarge, Error: "payload_too_large"})
+		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Format: string(streamFormat), Status: http.StatusRequestEntityTooLarge, ReqBytes: int(r.ContentLength), Error: "payload_too_large"})
 		h.rejectBody(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "Request body exceeds 20MB limit", true)
 		return
 	}
@@ -168,9 +177,16 @@ func (h *Handler) ServeProxy(w http.ResponseWriter, r *http.Request) {
 	if c := h.WAF.Get(); c != "" {
 		upstreamHeaders.Set("Cookie", c)
 	}
+	for _, hdr := range sessionAffinityHeaders {
+		if v := r.Header.Get(hdr); v != "" {
+			upstreamHeaders.Set(hdr, v)
+		}
+	}
 
 	body = InjectPrompt(body, path, h.Cfg.InjectSystemPrompt)
+	body = SanitizeChatBody(body, path, h.Cfg.MaxChatToolOutputBytes)
 	body = SanitizeResponsesBody(body, path, h.Cfg.NormalizedThinkingMode())
+	body = EnsureStreamUsage(body, path)
 
 	shape := ShapeAndFixReasoning(body, path)
 	h.Log.Info(fmt.Sprintf("REQ SHAPE %s", shape))
@@ -181,7 +197,7 @@ func (h *Handler) ServeProxy(w http.ResponseWriter, r *http.Request) {
 
 	if !h.isBreakerDisabled() && h.Breaker.IsOpen() {
 		h.Log.Info(fmt.Sprintf("%s %s -> REJECTED (circuit open)", method, rawPath))
-		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Format: string(streamFormat), Status: http.StatusServiceUnavailable, Error: "circuit_open"})
+		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: http.StatusServiceUnavailable, ReqBytes: len(body), Error: "circuit_open"})
 		h.respondJSON(w, http.StatusServiceUnavailable, errorBody("circuit_open", "Upstream circuit breaker open, retry later"))
 		return
 	}
@@ -341,8 +357,12 @@ func (h *Handler) responseTimeout(path string, bodyLen int) time.Duration {
 const reasoningSlowThresholdMs int64 = 240000 // 240s / 4m for /v1/responses or reasoning > 0
 
 func (h *Handler) slowThresholdMs(path string, reasoningTokens int) int64 {
+	return h.slowThresholdFor(path, reasoningTokens, false)
+}
+
+func (h *Handler) slowThresholdFor(path string, reasoningTokens int, sawReasoning bool) int64 {
 	base := h.Cfg.SlowResponse().Milliseconds()
-	if (isResponsesPath(path) || reasoningTokens > 0) && h.Cfg.SlowResponseMs >= 10000 && base < reasoningSlowThresholdMs {
+	if (isResponsesPath(path) || reasoningTokens > 0 || sawReasoning) && h.Cfg.SlowResponseMs >= 10000 && base < reasoningSlowThresholdMs {
 		return reasoningSlowThresholdMs
 	}
 	return base
@@ -448,7 +468,7 @@ func (h *Handler) doRequest(w http.ResponseWriter, r *http.Request, body []byte,
 		attemptHeaders := headers.Clone() // Cookie may be refreshed between attempts
 		resp, timedOut, err := h.roundTrip(reqCtx, method, upstreamURL, attemptHeaders, body, adaptiveTimeout)
 		if err != nil {
-			if h.handleTransportError(w, r, path, model, attempt, err, timedOut, reqCtx, streamFormat, reqStart, wroteHead) {
+			if h.handleTransportError(w, r, path, model, attempt, err, timedOut, reqCtx, streamFormat, reqStart, wroteHead, len(body)) {
 				return // terminal error response written
 			}
 			continue // retried
@@ -462,7 +482,7 @@ func (h *Handler) doRequest(w http.ResponseWriter, r *http.Request, body []byte,
 
 		// WAF 403/405 on the first attempt → re-warmup and retry once.
 		if (status == http.StatusForbidden || status == http.StatusMethodNotAllowed) && attempt == 0 {
-			if h.handleWafResponse(w, r, resp, model, headers, reqCtx, status, respStart, streamFormat, reqStart, wroteHead) {
+			if h.handleWafResponse(w, r, resp, model, headers, reqCtx, status, respStart, streamFormat, reqStart, wroteHead, len(body), attempt+1) {
 				return // forwarded a non-WAF response (or gave up)
 			}
 			continue // WAF retried; next attempt
@@ -559,7 +579,7 @@ func (h *Handler) doRequest(w http.ResponseWriter, r *http.Request, body []byte,
 		}
 
 		if status != http.StatusOK {
-			h.forwardNon200(w, r, resp, model, status, filtered, respStart, streamFormat, reqStart, wroteHead)
+			h.forwardNon200(w, r, resp, model, status, filtered, respStart, streamFormat, reqStart, wroteHead, len(body), attempt+1)
 			return
 		}
 
@@ -571,7 +591,7 @@ func (h *Handler) doRequest(w http.ResponseWriter, r *http.Request, body []byte,
 		if isSSE {
 			if isResponsesPath(path) && !streamRetried && !wroteHead {
 				dw := &deferredHeadWriter{w: w, status: http.StatusOK, headers: filtered}
-				shouldRetry := h.streamSSE(dw, r, resp, path, model, streamFormat, reqCtx, true, reqStart)
+				shouldRetry := h.streamSSE(dw, r, resp, path, model, streamFormat, reqCtx, true, reqStart, len(body), attempt+1)
 				wroteHead = dw.headSent
 				if shouldRetry {
 					streamRetried = true
@@ -588,16 +608,27 @@ func (h *Handler) doRequest(w http.ResponseWriter, r *http.Request, body []byte,
 				h.writeHead(w, http.StatusOK, filtered)
 				wroteHead = true
 			}
-			h.streamSSE(w, r, resp, path, model, streamFormat, reqCtx, false, reqStart)
+			h.streamSSE(w, r, resp, path, model, streamFormat, reqCtx, false, reqStart, len(body), attempt+1)
 		} else {
 			if !wroteHead {
 				h.writeHead(w, http.StatusOK, filtered)
 				wroteHead = true
 			}
-			h.copyBody(w, r, resp, path, model, streamFormat, reqStart)
+			h.copyBody(w, r, resp, path, model, streamFormat, reqStart, len(body), attempt+1)
 		}
 		return
 	}
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
 }
 
 // roundTrip performs one upstream request with an adaptive header-wait
@@ -619,6 +650,8 @@ func (h *Handler) roundTrip(ctx context.Context, method, url string, headers htt
 
 	req, err := http.NewRequestWithContext(attemptCtx, method, url, bytes.NewReader(body))
 	if err != nil {
+		timer.Stop()
+		cancel()
 		return nil, false, err
 	}
 	req.ContentLength = int64(len(body))
@@ -627,24 +660,30 @@ func (h *Handler) roundTrip(ctx context.Context, method, url string, headers htt
 	resp, err := h.Client.Do(req)
 	received.Store(true)
 	timer.Stop() // headers arrived (or attempt failed): deadline no longer applies
-	if err != nil && errors.Is(err, context.DeadlineExceeded) {
-		timedOut.Store(true)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			timedOut.Store(true)
+		}
+		cancel()
+		return resp, timedOut.Load(), err
 	}
-	if err == nil && timedOut.Load() {
+	if timedOut.Load() {
 		// The deadline fired in the instant between headers arriving and the
 		// received flag being set; the response body is already dead. Surface
 		// it as a timeout instead of streaming a broken body.
 		_ = resp.Body.Close()
+		cancel()
 		return nil, true, context.DeadlineExceeded
 	}
-	return resp, timedOut.Load(), err
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	return resp, false, nil
 }
 
 // handleTransportError handles a failed attempt. When the error is retryable
 // and attempts remain, it sleeps the backoff and returns false so the caller
 // continues the loop; otherwise it writes the terminal 504/502 response and
 // returns true.
-func (h *Handler) handleTransportError(w http.ResponseWriter, r *http.Request, path, model string, attempt int, err error, timedOut bool, ctx context.Context, streamFormat StreamFormat, reqStart time.Time, wroteHead bool) bool {
+func (h *Handler) handleTransportError(w http.ResponseWriter, r *http.Request, path, model string, attempt int, err error, timedOut bool, ctx context.Context, streamFormat StreamFormat, reqStart time.Time, wroteHead bool, reqBytes int) bool {
 	rawPath := r.URL.RequestURI()
 	method := r.Method
 	msg := transportMessage(err)
@@ -696,7 +735,7 @@ func (h *Handler) handleTransportError(w http.ResponseWriter, r *http.Request, p
 	}
 	// Node's handleError records the result without a durationMs (defaults 0).
 	h.Recorder.Result(model, models.ResultArgs{StatusCode: status, Error: msg})
-	h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, Error: msg})
+	h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, ReqBytes: reqBytes, Attempts: attempt + 1, Error: msg})
 	if wroteHead {
 		writeSSEErrorTail(w, streamFormat, code)
 	} else {
@@ -738,7 +777,7 @@ func transportMessage(err error) string {
 // marks the model degraded on empty output, and either retries after warmup
 // (returning false so the caller continues the loop) or forwards the non-WAF
 // response as-is (returning true).
-func (h *Handler) handleWafResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, model string, headers http.Header, ctx context.Context, status int, respStart time.Time, streamFormat StreamFormat, reqStart time.Time, wroteHead bool) bool {
+func (h *Handler) handleWafResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, model string, headers http.Header, ctx context.Context, status int, respStart time.Time, streamFormat StreamFormat, reqStart time.Time, wroteHead bool, reqBytes, attempts int) bool {
 	rawPath := r.URL.RequestURI()
 	method := r.Method
 	raw, readErr := io.ReadAll(resp.Body)
@@ -754,7 +793,7 @@ func (h *Handler) handleWafResponse(w http.ResponseWriter, r *http.Request, resp
 		}
 		h.Log.Info(fmt.Sprintf("%s %s -> ERROR: %s (final)", method, rawPath, readErr))
 		h.Recorder.Result(model, models.ResultArgs{StatusCode: http.StatusBadGateway, Error: "upstream_response_error"})
-		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: http.StatusBadGateway, Error: "upstream_response_error"})
+		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: http.StatusBadGateway, ReqBytes: reqBytes, Attempts: attempts, Error: "upstream_response_error"})
 		if wroteHead {
 			writeSSEErrorTail(w, streamFormat, "upstream_response_error")
 		} else {
@@ -776,7 +815,7 @@ func (h *Handler) handleWafResponse(w http.ResponseWriter, r *http.Request, resp
 			StatusCode: status, DurationMs: dur,
 			Error: "http_" + strconv.Itoa(status), EmptyOutput: emptyOutput,
 		})
-		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, DurationMs: dur, Error: "http_" + strconv.Itoa(status)})
+		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, DurationMs: dur, ReqBytes: reqBytes, Attempts: attempts, Error: "http_" + strconv.Itoa(status)})
 		// 4xx is "neither" for the circuit breaker (see the accounting comment
 		// in doRequest): a non-WAF 403/405 is a client-side rejection, not an
 		// upstream outage. Recording it as a failure would let an expired API
@@ -803,7 +842,7 @@ func (h *Handler) handleWafResponse(w http.ResponseWriter, r *http.Request, resp
 
 // forwardNon200 buffers a non-200 upstream body and forwards it to the client
 // with filtered headers (handler.mjs l.294-322).
-func (h *Handler) forwardNon200(w http.ResponseWriter, r *http.Request, resp *http.Response, model string, status int, filtered http.Header, respStart time.Time, streamFormat StreamFormat, reqStart time.Time, wroteHead bool) {
+func (h *Handler) forwardNon200(w http.ResponseWriter, r *http.Request, resp *http.Response, model string, status int, filtered http.Header, respStart time.Time, streamFormat StreamFormat, reqStart time.Time, wroteHead bool, reqBytes, attempts int) {
 	rawPath := r.URL.RequestURI()
 	method := r.Method
 	raw, readErr := io.ReadAll(resp.Body)
@@ -819,7 +858,7 @@ func (h *Handler) forwardNon200(w http.ResponseWriter, r *http.Request, resp *ht
 		// interprets it as a successful but empty completion.
 		h.Log.Info(fmt.Sprintf("%s %s -> ERROR: %s (final)", method, rawPath, readErr))
 		h.Recorder.Result(model, models.ResultArgs{StatusCode: http.StatusBadGateway, Error: "upstream_response_error"})
-		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: http.StatusBadGateway, Error: "upstream_response_error"})
+		h.logEntry(logstore.Entry{Time: time.Now(), Level: logstore.LevelError, Path: rawPath, Model: model, Format: string(streamFormat), Status: http.StatusBadGateway, ReqBytes: reqBytes, Attempts: attempts, Error: "upstream_response_error"})
 		if wroteHead {
 			writeSSEErrorTail(w, streamFormat, "upstream_response_error")
 		} else {
@@ -842,7 +881,7 @@ func (h *Handler) forwardNon200(w http.ResponseWriter, r *http.Request, resp *ht
 	if status >= 400 {
 		level, entryErr = logstore.LevelError, "http_"+strconv.Itoa(status)
 	}
-	h.logEntry(logstore.Entry{Time: time.Now(), Level: level, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, DurationMs: dur, Error: entryErr})
+	h.logEntry(logstore.Entry{Time: time.Now(), Level: level, Path: rawPath, Model: model, Format: string(streamFormat), Status: status, DurationMs: dur, ReqBytes: reqBytes, Attempts: attempts, Error: entryErr})
 	if wroteHead {
 		writeSSEErrorTail(w, streamFormat, "http_"+strconv.Itoa(status))
 	} else {
@@ -852,7 +891,7 @@ func (h *Handler) forwardNon200(w http.ResponseWriter, r *http.Request, resp *ht
 
 // streamSSE runs the SSE pump and records the result (handler.mjs l.337-349).
 // Returns true when an early zero-output drop on /v1/responses should retry on a fresh TCP connection.
-func (h *Handler) streamSSE(w http.ResponseWriter, r *http.Request, resp *http.Response, path, model string, streamFormat StreamFormat, ctx context.Context, retryOnZeroOutput bool, reqStart time.Time) bool {
+func (h *Handler) streamSSE(w http.ResponseWriter, r *http.Request, resp *http.Response, path, model string, streamFormat StreamFormat, ctx context.Context, retryOnZeroOutput bool, reqStart time.Time, reqBytes, attempts int) bool {
 	rawPath := r.URL.RequestURI()
 	method := r.Method
 	prefix := fmt.Sprintf("%s %s <- ", method, rawPath)
@@ -881,6 +920,7 @@ func (h *Handler) streamSSE(w http.ResponseWriter, r *http.Request, resp *http.R
 			Format: string(streamFormat), Status: res.StatusCode, DurationMs: res.DurationMs,
 			TokensIn: res.TokensIn, TokensOut: res.TokensOut,
 			CacheRead: res.CacheRead, CacheWrite: res.CacheWrite,
+			Reasoning: res.Reasoning, ReqBytes: reqBytes, Attempts: attempts,
 			Error: res.Error,
 		})
 		return false
@@ -900,6 +940,7 @@ func (h *Handler) streamSSE(w http.ResponseWriter, r *http.Request, resp *http.R
 		Format: string(streamFormat), Status: res.StatusCode, DurationMs: res.DurationMs,
 		TokensIn: res.TokensIn, TokensOut: res.TokensOut,
 		CacheRead: res.CacheRead, CacheWrite: res.CacheWrite,
+		Reasoning: res.Reasoning, ReqBytes: reqBytes, Attempts: attempts,
 		Error: res.Error,
 	})
 
@@ -914,14 +955,14 @@ func (h *Handler) streamSSE(w http.ResponseWriter, r *http.Request, resp *http.R
 	}
 
 	// Slow-response degrade on a clean 200 (stream.mjs end-handler onDegrade).
-	if res.StatusCode == http.StatusOK && res.DurationMs >= h.slowThresholdMs(path, res.Reasoning) {
+	if res.StatusCode == http.StatusOK && res.DurationMs >= h.slowThresholdFor(path, res.Reasoning, res.SawReasoning) {
 		h.Health.MarkDegraded(model, fmt.Sprintf("slow_%dms", res.DurationMs))
 	}
 	return false
 }
 
 // copyBody copies a non-SSE 200 body to the client and records the result.
-func (h *Handler) copyBody(w http.ResponseWriter, r *http.Request, resp *http.Response, path, model string, streamFormat StreamFormat, reqStart time.Time) {
+func (h *Handler) copyBody(w http.ResponseWriter, r *http.Request, resp *http.Response, path, model string, streamFormat StreamFormat, reqStart time.Time, reqBytes, attempts int) {
 	rawPath := r.URL.RequestURI()
 	copyStart := time.Now()
 	// Write deadline: a stalled client that stops reading fills its TCP send
@@ -947,6 +988,7 @@ func (h *Handler) copyBody(w http.ResponseWriter, r *http.Request, resp *http.Re
 		Format: string(streamFormat), Status: http.StatusOK, DurationMs: dur,
 		TokensIn: usage.Input, TokensOut: usage.Output,
 		CacheRead: usage.CacheRead, CacheWrite: usage.CacheWrite,
+		Reasoning: usage.Reasoning, ReqBytes: reqBytes, Attempts: attempts,
 	})
 	h.Log.Info(fmt.Sprintf("%s %s <- 200 (complete %dms%s)", r.Method, rawPath, dur, formatTokenMetrics(usage.Input, usage.Output, usage.CacheRead, usage.Reasoning)))
 	if dur >= h.slowThresholdMs(path, usage.Reasoning) {

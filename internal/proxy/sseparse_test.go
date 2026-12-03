@@ -326,3 +326,49 @@ func TestFrameClassifierResponsesCompletedAndUsage(t *testing.T) {
 		}
 	})
 }
+
+func TestFrameClassifierCumulativeUsageNoDoubleCount(t *testing.T) {
+	t.Run("anthropic message_start plus message_delta uses high-water mark", func(t *testing.T) {
+		c, _ := newTestClassifier(t)
+		c.Analyze([]byte("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1,\"cache_read_input_tokens\":200,\"cache_creation_input_tokens\":50}}}\n\n"))
+		c.Analyze([]byte("data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42,\"cache_read_input_tokens\":200}}\n\n"))
+		u := c.Usage()
+		if u.Input != 25 || u.Output != 42 || u.CacheRead != 200 || u.CacheWrite != 50 {
+			t.Errorf("Usage() = %+v, want {Input:25 Output:42 CacheRead:200 CacheWrite:50}", u)
+		}
+	})
+
+	t.Run("responses in_progress plus completed does not double count", func(t *testing.T) {
+		c, _ := newTestClassifier(t)
+		c.Analyze([]byte("data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens_details\":{\"reasoning_tokens\":10}}}}\n\n"))
+		c.Analyze([]byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":45,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n"))
+		u := c.Usage()
+		if u.Input != 100 || u.Output != 45 || u.CacheRead != 80 || u.Reasoning != 20 {
+			t.Errorf("Usage() = %+v, want {Input:100 Output:45 CacheRead:80 Reasoning:20}", u)
+		}
+	})
+}
+
+func TestFrameClassifierSawReasoning(t *testing.T) {
+	cases := []struct {
+		name  string
+		frame string
+		want  bool
+	}{
+		{"openai reasoning_content", "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n", true},
+		{"openai reasoning", "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hmm\"}}]}\n\n", true},
+		{"anthropic thinking_delta", "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n", true},
+		{"anthropic content_block thinking", "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}}\n\n", true},
+		{"responses reasoning event", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"hmm\"}\n\n", true},
+		{"normal text delta", "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestClassifier(t)
+			c.Analyze([]byte(tc.frame))
+			if got := c.SawReasoning(); got != tc.want {
+				t.Errorf("SawReasoning() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

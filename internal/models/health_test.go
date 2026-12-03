@@ -457,3 +457,43 @@ func TestProbeOnceClearsLockOn200(t *testing.T) {
 		t.Fatal("probe 200 must delete the failCounts entry")
 	}
 }
+
+func TestHealthSnapshotLocksAndUnlock(t *testing.T) {
+	h := NewHealth()
+	if locks := h.SnapshotLocks(); len(locks) != 0 {
+		t.Fatalf("initial SnapshotLocks = %v, want empty", locks)
+	}
+	h.MarkFailed("m-b", 502)
+	h.MarkExhausted("m-a")
+	h.MarkDegraded("m-c", "slow_35000ms")
+
+	locks := h.SnapshotLocks()
+	if len(locks) != 3 {
+		t.Fatalf("len(SnapshotLocks) = %d, want 3", len(locks))
+	}
+	if locks[0].Model != "m-a" || locks[0].Reason != "rate_limit_429" {
+		t.Errorf("locks[0] = %+v, want m-a rate_limit_429", locks[0])
+	}
+	if locks[1].Model != "m-b" || locks[1].Reason != "http_502" || locks[1].FailCount != 1 {
+		t.Errorf("locks[1] = %+v, want m-b http_502 FailCount=1", locks[1])
+	}
+	if locks[2].Model != "m-c" || locks[2].Reason != "slow_35000ms" {
+		t.Errorf("locks[2] = %+v, want m-c slow_35000ms", locks[2])
+	}
+
+	if !h.Unlock("m-b") {
+		t.Error("Unlock(m-b) = false, want true")
+	}
+	if !h.IsHealthy("m-b") {
+		t.Error("m-b must be healthy after Unlock")
+	}
+	if h.Unlock("nonexistent") {
+		t.Error("Unlock(nonexistent) = true, want false")
+	}
+	if n := h.UnlockAll(); n != 2 {
+		t.Errorf("UnlockAll() = %d, want 2", n)
+	}
+	if locks := h.SnapshotLocks(); len(locks) != 0 {
+		t.Errorf("SnapshotLocks after UnlockAll = %v, want empty", locks)
+	}
+}

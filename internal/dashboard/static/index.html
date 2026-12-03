@@ -202,6 +202,7 @@ pre {
   <section id="tab-overview" class="tabpage">
     <div class="row">
       <h1>Overview</h1>
+      <button id="ov-reset-breaker">Reset Circuit</button>
       <button id="ov-refresh">Refresh</button>
     </div>
     <div class="cards">
@@ -226,6 +227,18 @@ pre {
           <tr><th>ID</th><th>Object</th><th>Created</th><th>Owned by</th></tr>
         </thead>
         <tbody id="md-body"></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:16px">
+      <h2>Locked Models (Cooldown)</h2>
+      <button id="md-unlock-all">Unlock All</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Model</th><th>Reason</th><th class="num">Failures</th><th class="num">Remaining</th><th>Action</th></tr>
+        </thead>
+        <tbody id="md-locked-body"></tbody>
       </table>
     </div>
     <div class="msg muted" id="msg-models"></div>
@@ -273,12 +286,19 @@ pre {
       <button id="logs-pause">Pause</button>
       <span class="muted" id="logs-updated"></span>
     </div>
+    <div class="cards" id="logs-summary">
+      <div class="card"><div class="k">Requests / Retries</div><div class="v" id="ls-reqs">0 / 0</div></div>
+      <div class="card"><div class="k">Tokens In (Cached)</div><div class="v" id="ls-in">0 (0%)</div></div>
+      <div class="card"><div class="k">Tokens Out (Reasoning)</div><div class="v" id="ls-out">0 (0)</div></div>
+      <div class="card"><div class="k">Est. Uncached / Net Cost</div><div class="v" id="ls-cost">$0.0000</div></div>
+    </div>
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
             <th>Time</th><th>Level</th><th>Path</th><th>Model</th><th>Format</th>
-            <th>Status</th><th class="num">Tokens in</th><th class="num">Tokens out</th>
+            <th>Status</th><th class="num">Req KB</th><th class="num">Tokens in</th><th class="num">Cached</th>
+            <th class="num">Tokens out</th><th class="num">Reasoning</th><th class="num">Att.</th>
             <th class="num">Duration</th><th>Error</th>
           </tr>
         </thead>
@@ -448,6 +468,7 @@ pre {
       $("#ov-waf").className = "v " + (st.wafCookie ? "ok" : "bad");
       $("#ov-circuit").textContent = st.circuitOpen ? "Open" : "Closed";
       $("#ov-circuit").className = "v " + (st.circuitOpen ? "bad" : "ok");
+      $("#ov-reset-breaker").disabled = !(st.circuitOpen || (st.consecutiveFails > 0));
       $("#ov-active").textContent = String(st.activeStreams);
       $("#ov-models").textContent = st.availableModels + " / " + st.staticModels + " (" + (st.modelSource || "static") + ")";
     } catch (e) {
@@ -463,15 +484,48 @@ pre {
       if (!data) { return; }
       var models = data.models || [];
       if (!models.length) {
-        $("#md-body").innerHTML = '<tr><td colspan="4" class="muted">No models configured.</td></tr>';
-        return;
+        $("#md-body").innerHTML = '<tr><td colspan="4" class="muted">No healthy models available.</td></tr>';
+      } else {
+        $("#md-body").innerHTML = models.map(function (m) {
+          return "<tr><td class=\"mono\">" + esc(m.id) + "</td><td>" + esc(m.object) +
+            "</td><td>" + fmtDate(m.created) + "</td><td>" + esc(m.owned_by) + "</td></tr>";
+        }).join("");
       }
-      $("#md-body").innerHTML = models.map(function (m) {
-        return "<tr><td class=\"mono\">" + esc(m.id) + "</td><td>" + esc(m.object) +
-          "</td><td>" + fmtDate(m.created) + "</td><td>" + esc(m.owned_by) + "</td></tr>";
-      }).join("");
+      var locked = data.lockedModels || [];
+      $("#md-unlock-all").disabled = !locked.length;
+      if (!locked.length) {
+        $("#md-locked-body").innerHTML = '<tr><td colspan="5" class="muted">No models currently locked.</td></tr>';
+      } else {
+        $("#md-locked-body").innerHTML = locked.map(function (l) {
+          return "<tr><td class=\"mono\">" + esc(l.model) + "</td><td class=\"mono err-text\">" + esc(l.reason) +
+            '</td><td class="num">' + (l.failCount || 0) + '</td><td class="num">' + (l.remainingSec || 0) + "s</td>" +
+            '<td><button data-unlock="' + esc(l.model) + '">Unlock</button></td></tr>';
+        }).join("");
+      }
     } catch (e) {
       if (!e.unauthorized) { setMsg("models", "Failed to load: " + e.message); }
+    }
+  }
+  async function resetBreaker() {
+    try {
+      await apiJSON("/api/breaker/reset", { method: "POST" });
+      setMsg("overview", "Circuit breaker reset.");
+      loadOverview();
+    } catch (e) {
+      if (!e.unauthorized) { setMsg("overview", "Failed to reset breaker: " + e.message); }
+    }
+  }
+  async function unlockModels(modelId) {
+    try {
+      await apiJSON("/api/models/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(modelId ? { model: modelId } : {})
+      });
+      setMsg("models", modelId ? ("Unlocked " + modelId + ".") : "Unlocked all models.");
+      loadModels();
+    } catch (e) {
+      if (!e.unauthorized) { setMsg("models", "Failed to unlock: " + e.message); }
     }
   }
 
@@ -705,8 +759,44 @@ pre {
   }
 
   // ---- Logs ----
+  var MODEL_PRICING = {
+    "deepseek-v4-flash": { inPerM: 0.07, outPerM: 0.14, cacheMult: 0.25 },
+    "glm-5.3":           { inPerM: 1.40, outPerM: 4.40, cacheMult: 0.25 },
+    "claude-opus-5":     { inPerM: 5.00, outPerM: 25.00, cacheMult: 0.10 },
+    "claude-opus-4-8":   { inPerM: 5.00, outPerM: 25.00, cacheMult: 0.10 },
+    "gpt-5.6-sol":       { inPerM: 5.00, outPerM: 30.00, cacheMult: 0.10 },
+    "gpt-6-astra":       { inPerM: 10.00, outPerM: 50.00, cacheMult: 0.10 }
+  };
+  function renderLogsSummary(entries) {
+    var reqs = entries.length, retries = 0, totIn = 0, totCache = 0, totOut = 0, totReason = 0;
+    var uncachedCost = 0, netCost = 0;
+    entries.forEach(function (e) {
+      var att = e.attempts || 0;
+      if (att > 1) { retries++; }
+      var inT = e.tokensIn || 0, cRead = e.cacheRead || 0, outT = e.tokensOut || 0, reas = e.reasoning || 0;
+      totIn += inT; totCache += cRead; totOut += outT; totReason += reas;
+      var p = MODEL_PRICING[e.model];
+      if (p) {
+        var effCache = Math.min(cRead, inT);
+        uncachedCost += (inT * p.inPerM + outT * p.outPerM) / 1e6;
+        netCost += ((inT - effCache) * p.inPerM + effCache * p.inPerM * p.cacheMult + outT * p.outPerM) / 1e6;
+      }
+    });
+    var hitPct = totIn > 0 ? Math.round((totCache / totIn) * 100) : 0;
+    $("#ls-reqs").textContent = reqs + " / " + retries;
+    $("#ls-in").textContent = totIn + " (" + totCache + ", " + hitPct + "%)";
+    $("#ls-out").textContent = totOut + " (" + totReason + ")";
+    $("#ls-cost").textContent = "$" + uncachedCost.toFixed(4) + " / $" + netCost.toFixed(4);
+  }
+  function fmtCached(e) {
+    var c = e.cacheRead || 0, inT = e.tokensIn || 0;
+    if (!c) { return "0"; }
+    if (inT > 0) { return c + " (" + Math.round((c / inT) * 100) + "%)"; }
+    return String(c);
+  }
   function logRow(e) {
     var isErr = e.level === "error" || (typeof e.status === "number" && e.status >= 400);
+    var kb = e.reqBytes ? (e.reqBytes / 1024).toFixed(1) : "-";
     return "<tr class=\"" + (isErr ? "err" : "") + "\">" +
       '<td class="nowrap">' + fmtTime(e.time) + "</td>" +
       '<td><span class="lvl ' + (isErr ? "error" : "info") + '">' + esc(e.level || "") + "</span></td>" +
@@ -714,8 +804,12 @@ pre {
       '<td class="mono">' + esc(e.model) + "</td>" +
       "<td>" + esc(e.format || "-") + "</td>" +
       "<td>" + (e.status || "-") + "</td>" +
+      '<td class="num">' + kb + "</td>" +
       '<td class="num">' + (e.tokensIn || 0) + "</td>" +
+      '<td class="num">' + fmtCached(e) + "</td>" +
       '<td class="num">' + (e.tokensOut || 0) + "</td>" +
+      '<td class="num">' + (e.reasoning || 0) + "</td>" +
+      '<td class="num">' + (e.attempts || 1) + "</td>" +
       '<td class="num">' + (e.durationMs ? e.durationMs + " ms" : "-") + "</td>" +
       '<td class="mono err-text">' + esc(e.error || "") + "</td>" +
       "</tr>";
@@ -725,8 +819,9 @@ pre {
       var data = await apiJSON("/api/logs?level=" + (logsFilter === "error" ? "error" : "all") + "&limit=200");
       setMsg("logs", "");
       var entries = (data && data.entries) ? data.entries : [];
+      renderLogsSummary(entries);
       if (!entries.length) {
-        $("#logs-body").innerHTML = '<tr><td colspan="10" class="muted">No entries.</td></tr>';
+        $("#logs-body").innerHTML = '<tr><td colspan="14" class="muted">No entries.</td></tr>';
       } else {
         $("#logs-body").innerHTML = entries.map(logRow).join("");
       }
@@ -847,7 +942,13 @@ pre {
   function init() {
     $$(".tab").forEach(function (b) { b.addEventListener("click", function () { showTab(b.dataset.tab); }); });
     $("#ov-refresh").addEventListener("click", loadOverview);
+    $("#ov-reset-breaker").addEventListener("click", resetBreaker);
     $("#md-refresh").addEventListener("click", loadModels);
+    $("#md-unlock-all").addEventListener("click", function () { unlockModels(""); });
+    $("#md-locked-body").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("button[data-unlock]");
+      if (btn) { unlockModels(btn.dataset.unlock); }
+    });
     $("#gen-run").addEventListener("click", generate);
     $("#gen-copy").addEventListener("click", copyOutput);
     $$("#gen-mode, #gen-format").forEach(function (el) { el.addEventListener("change", generate); });

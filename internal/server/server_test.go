@@ -338,3 +338,59 @@ func TestShutdown(t *testing.T) {
 		t.Error("request after Shutdown succeeded, want connection error")
 	}
 }
+
+func TestActiveStreamsLiveDuringRequest(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/" {
+			_, _ = io.WriteString(w, "ok")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		close(started)
+		<-release
+		_, _ = io.WriteString(w, "event: message_stop\ndata: {}\n\n")
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		up.Close()
+	})
+
+	_, base := startServer(t, up, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := http.Post(base+"/v1/messages", "application/json", strings.NewReader(`{"model":"m1","stream":true}`))
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+
+	<-started
+	_, hBody := getJSON(t, base+"/health")
+	if hBody["activeStreams"] != float64(1) {
+		t.Errorf("/health activeStreams = %v, want 1 during live stream", hBody["activeStreams"])
+	}
+	_, sBody := getJSON(t, base+"/api/status")
+	if sBody["activeStreams"] != float64(1) {
+		t.Errorf("/api/status activeStreams = %v, want 1 during live stream", sBody["activeStreams"])
+	}
+
+	close(release)
+	<-done
+
+	_, hAfter := getJSON(t, base+"/health")
+	if hAfter["activeStreams"] != float64(0) {
+		t.Errorf("/health activeStreams = %v, want 0 after stream ends", hAfter["activeStreams"])
+	}
+}

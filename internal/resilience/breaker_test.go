@@ -111,3 +111,19 @@ func TestBreakerOpenUntilBoundary(t *testing.T) {
 	}
 }
 
+func TestBreakerReset(t *testing.T) {
+	b := NewBreaker()
+	for i := 0; i < 5; i++ {
+		b.RecordFailure()
+	}
+	if !b.IsOpen() || b.ConsecutiveFails() != 5 {
+		t.Fatalf("expected open breaker with 5 fails, got open=%v fails=%d", b.IsOpen(), b.ConsecutiveFails())
+	}
+	b.Reset()
+	if b.IsOpen() {
+		t.Fatal("breaker must be closed after Reset")
+	}
+	if b.ConsecutiveFails() != 0 {
+		t.Fatalf("ConsecutiveFails() = %d after Reset, want 0", b.ConsecutiveFails())
+	}
+}

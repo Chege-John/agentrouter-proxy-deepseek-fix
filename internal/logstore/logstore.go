@@ -28,6 +28,9 @@ type Entry struct {
 	TokensOut  int       `json:"tokensOut"`
 	CacheRead  int       `json:"cacheRead"`
 	CacheWrite int       `json:"cacheWrite"`
+	Reasoning  int       `json:"reasoning"`
+	ReqBytes   int       `json:"reqBytes"`
+	Attempts   int       `json:"attempts"`
 	Error      string    `json:"error"`
 }
 

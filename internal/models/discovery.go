@@ -29,10 +29,13 @@ type Model struct {
 // Discovery holds the current model list and its source (static or dynamic).
 // Mirrors src/models/discovery.mjs.
 type Discovery struct {
-	mu         sync.RWMutex
-	list       []Model
-	source     string
-	staticList []Model // snapshot of the static list, restored on any fetch failure
+	mu          sync.RWMutex
+	list        []Model
+	source      string
+	staticList  []Model // snapshot of the static list, restored on any fetch failure
+	targetProto string
+	getHeaders  func() map[string]string
+	getCookie   func() string
 }
 
 // NewDiscovery seeds Discovery with the static list (object model, created
@@ -68,6 +71,22 @@ func (d *Discovery) Source() string {
 	return d.source
 }
 
+// SetTargetProto configures the upstream protocol ("http" or "https").
+func (d *Discovery) SetTargetProto(proto string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.targetProto = proto
+}
+
+// SetRequestAuth configures optional spoof-header and WAF-cookie providers
+// used when fetching /v1/models.
+func (d *Discovery) SetRequestAuth(getHeaders func() map[string]string, getCookie func() string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.getHeaders = getHeaders
+	d.getCookie = getCookie
+}
+
 // Fetch refreshes the model list from GET /v1/models. Empty apiKey is a
 // no-op, mirrors the Node guard on AR_API_KEY.
 //
@@ -80,14 +99,32 @@ func (d *Discovery) Fetch(ctx context.Context, client *http.Client, host string,
 	if apiKey == "" {
 		return
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL(host, port, "/v1/models"), nil)
+	d.mu.RLock()
+	proto := d.targetProto
+	getHeaders := d.getHeaders
+	getCookie := d.getCookie
+	d.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL(proto, host, port, "/v1/models"), nil)
 	if err != nil {
 		slog.Warn(fmt.Sprintf("Model discovery failed: %v, using static list", err))
 		d.fallbackStatic()
 		return
 	}
+	if getHeaders != nil {
+		for k, v := range getHeaders() {
+			req.Header.Set(k, v)
+		}
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "agentrouter-spoof-proxy/1.0")
+	}
+	if getCookie != nil {
+		if cookie := getCookie(); cookie != "" {
+			req.Header.Set("Cookie", cookie)
+		}
+	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
-	req.Header.Set("User-Agent", "agentrouter-spoof-proxy/1.0")
 	req.Header.Set("Accept", "application/json")
 
 	c := clientWithTimeout(client, 15*time.Second)
@@ -146,13 +183,15 @@ func (d *Discovery) fallbackStatic() {
 	d.source = "static"
 }
 
-// upstreamURL builds an upstream URL. Scheme follows the production default:
-// port 443 is https, anything else is http. That covers TARGET_PROTOCOL=http
-// and plain-HTTP test upstreams.
-func upstreamURL(host string, port int, path string) string {
-	scheme := "https"
-	if port != 443 {
-		scheme = "http"
+// upstreamURL builds an upstream URL. When proto is "http" or "https", it is
+// used directly; otherwise port 443 defaults to https and anything else to http.
+func upstreamURL(proto, host string, port int, path string) string {
+	scheme := proto
+	if scheme != "http" && scheme != "https" {
+		scheme = "https"
+		if port != 443 {
+			scheme = "http"
+		}
 	}
 	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port)) + path
 }

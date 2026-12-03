@@ -51,6 +51,7 @@ func (s *Server) handleDashStatus(w http.ResponseWriter, r *http.Request) {
 		"circuitOpen":      s.breaker.IsOpen(),
 		"consecutiveFails": s.breaker.ConsecutiveFails(),
 		"mode":             s.Mode(),
+		"lockedModels":     s.health.SnapshotLocks(),
 	})
 }
 
@@ -61,13 +62,14 @@ func (s *Server) handleDashConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"baseUrl":    "http://" + net.JoinHostPort(s.cfg.ListenAddr, strconv.Itoa(s.cfg.ListenPort)),
-		"listenAddr": s.cfg.ListenAddr,
-		"listenPort": s.cfg.ListenPort,
-		"upstream":   s.cfg.Upstream(),
-		"mode":       s.Mode(),
-		"proxyAuth":  s.cfg.ProxyAuthToken != "",
-		"models":     s.health.HealthyModels(s.discovery.List()),
+		"baseUrl":      "http://" + net.JoinHostPort(s.cfg.ListenAddr, strconv.Itoa(s.cfg.ListenPort)),
+		"listenAddr":   s.cfg.ListenAddr,
+		"listenPort":   s.cfg.ListenPort,
+		"upstream":     s.cfg.Upstream(),
+		"mode":         s.Mode(),
+		"proxyAuth":    s.cfg.ProxyAuthToken != "",
+		"models":       s.health.HealthyModels(s.discovery.List()),
+		"lockedModels": s.health.SnapshotLocks(),
 		"checkin": map[string]any{
 			"configured":      s.cfg.CheckinWorkdir != "",
 			"cmd":             s.cfg.CheckinCmd,
@@ -149,4 +151,48 @@ func (s *Server) handleDashLogs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"entries": out})
+}
+
+// handleDashBreakerReset serves POST /api/breaker/reset, resetting the circuit breaker.
+func (s *Server) handleDashBreakerReset(w http.ResponseWriter, r *http.Request) {
+	if !s.dashAuth(w, r) {
+		return
+	}
+	s.breaker.Reset()
+	respondJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"circuitOpen":      false,
+		"consecutiveFails": 0,
+	})
+}
+
+// handleDashModelsUnlock serves POST /api/models/unlock with optional {"model": "..."}.
+// When model is empty, all model cooldown locks are cleared.
+func (s *Server) handleDashModelsUnlock(w http.ResponseWriter, r *http.Request) {
+	if !s.dashAuth(w, r) {
+		return
+	}
+	var body struct {
+		Model string `json:"model"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		rejectLocally(w, r, http.StatusBadRequest, "bad_request", "Failed to read request body")
+		return
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &body); err != nil {
+			rejectLocally(w, r, http.StatusBadRequest, "bad_request", "Invalid JSON body")
+			return
+		}
+	}
+	if body.Model != "" {
+		s.health.Unlock(body.Model)
+	} else {
+		s.health.UnlockAll()
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"lockedModels": s.health.SnapshotLocks(),
+	})
 }

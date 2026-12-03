@@ -39,6 +39,21 @@ func TestUsageFromFrame(t *testing.T) {
 			Usage{Input: 10, Output: 15, Reasoning: 8},
 		},
 		{
+			"deepseek chunk with prompt_cache_hit_tokens",
+			`{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_cache_hit_tokens":80,"prompt_cache_miss_tokens":20}}`,
+			Usage{Input: 100, Output: 20, CacheRead: 80},
+		},
+		{
+			"deepseek chunk with both prompt_tokens_details and prompt_cache_hit_tokens does not double count",
+			`{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":80},"prompt_cache_hit_tokens":80}}`,
+			Usage{Input: 100, Output: 20, CacheRead: 80},
+		},
+		{
+			"both reasoning token fields present does not double count",
+			`{"usage":{"output_tokens":30,"output_tokens_details":{"reasoning_tokens":12},"completion_tokens_details":{"reasoning_tokens":12}}}`,
+			Usage{Output: 30, Reasoning: 12},
+		},
+		{
 			"responses api response.completed frame",
 			`{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":100,"output_tokens":50,"input_tokens_details":{"cached_tokens":40},"output_tokens_details":{"reasoning_tokens":20}}}}`,
 			Usage{Input: 100, Output: 50, CacheRead: 40, Reasoning: 20},
@@ -124,6 +139,16 @@ func TestUsageFromBody(t *testing.T) {
 			"responses api body",
 			`{"id":"resp_1","usage":{"input_tokens":120,"output_tokens":45,"input_tokens_details":{"cached_tokens":60},"output_tokens_details":{"reasoning_tokens":15}}}`,
 			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15},
+		},
+		{
+			"deepseek body with prompt_cache_hit_tokens",
+			`{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":200,"completion_tokens":10,"prompt_cache_hit_tokens":150,"prompt_cache_miss_tokens":50}}`,
+			Usage{Input: 200, Output: 10, CacheRead: 150},
+		},
+		{
+			"deepseek body with both cached_tokens and prompt_cache_hit_tokens does not double count",
+			`{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":200,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":150},"prompt_cache_hit_tokens":150}}`,
+			Usage{Input: 200, Output: 10, CacheRead: 150},
 		},
 		{
 			"no usage",

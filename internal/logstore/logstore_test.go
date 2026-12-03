@@ -101,3 +101,21 @@ func TestStoreConcurrentAdds(t *testing.T) {
 		}
 	}
 }
+
+func TestStorePreservesDiagnosticFields(t *testing.T) {
+	s := NewStore(4)
+	s.Add(Entry{
+		Status: 200, TokensIn: 1000, TokensOut: 200,
+		CacheRead: 800, CacheWrite: 100, Reasoning: 50,
+		ReqBytes: 4096, Attempts: 2,
+	})
+	got := s.List()
+	if len(got) != 1 {
+		t.Fatalf("len = %d, want 1", len(got))
+	}
+	e := got[0]
+	if e.TokensIn != 1000 || e.TokensOut != 200 || e.CacheRead != 800 || e.CacheWrite != 100 ||
+		e.Reasoning != 50 || e.ReqBytes != 4096 || e.Attempts != 2 {
+		t.Errorf("diagnostic fields not preserved: %+v", e)
+	}
+}

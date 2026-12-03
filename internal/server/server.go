@@ -62,10 +62,14 @@ func New(cfg *config.Config) *Server {
 	wafStore.SetTarget(cfg.TargetProto, cfg.TargetHost, cfg.TargetPort)
 	breaker := resilience.NewBreaker()
 	discovery := models.NewDiscovery(cfg.StaticModelIDs())
+	discovery.SetTargetProto(cfg.TargetProto)
+	discovery.SetRequestAuth(func() map[string]string {
+		return auth.GenericHeadersForProfile(cfg.NormalizedSpoofProfile())
+	}, wafStore.Get)
 	health := models.NewHealth()
+	health.SetTargetProto(cfg.TargetProto)
 	recorder := models.NewRecorder(cfg.SlowResponseMs)
 	client := &http.Client{Transport: cfg.Transport()}
-	active := &atomic.Int64{}
 	logs := logstore.NewStore(500)
 	handler := proxy.NewHandler(cfg, wafStore, breaker, discovery, health, recorder, client, logger, logs)
 
@@ -78,7 +82,7 @@ func New(cfg *config.Config) *Server {
 		discovery: discovery,
 		health:    health,
 		recorder:  recorder,
-		active:    active,
+		active:    handler.Active,
 		logs:      logs,
 	}
 
@@ -258,6 +262,8 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("GET /api/mode", s.handleDashModeGet)
 	mux.HandleFunc("POST /api/mode", s.handleDashModeSet)
 	mux.HandleFunc("GET /api/logs", s.handleDashLogs)
+	mux.HandleFunc("POST /api/breaker/reset", s.handleDashBreakerReset)
+	mux.HandleFunc("POST /api/models/unlock", s.handleDashModelsUnlock)
 	mux.HandleFunc("GET /api/checkin/status", s.handleCheckinStatus)
 	mux.HandleFunc("POST /api/checkin/run", s.handleCheckinRun)
 

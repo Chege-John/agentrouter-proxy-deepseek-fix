@@ -84,17 +84,18 @@ type Options struct {
 // EmptyOutput reports whether an SSE stream produced no real data event.
 // TokensIn/Out and the cache fields are the token totals seen in the stream.
 type Result struct {
-	StatusCode  int
-	DurationMs  int64
-	Chunks      int
-	Error       string
-	EmptyOutput bool
-	CanRetry    bool
-	TokensIn    int
-	TokensOut   int
-	CacheRead   int
-	CacheWrite  int
-	Reasoning   int
+	StatusCode   int
+	DurationMs   int64
+	Chunks       int
+	Error        string
+	EmptyOutput  bool
+	CanRetry     bool
+	SawReasoning bool
+	TokensIn     int
+	TokensOut    int
+	CacheRead    int
+	CacheWrite   int
+	Reasoning    int
 }
 
 // frame is a unit of output handed to the single-writer OUTPUT goroutine.
@@ -186,6 +187,7 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 		res.CacheRead = u.CacheRead
 		res.CacheWrite = u.CacheWrite
 		res.Reasoning = u.Reasoning
+		res.SawReasoning = classifier.SawReasoning()
 	}
 
 	go func() {

@@ -1728,3 +1728,53 @@ func TestDashboardRootServed(t *testing.T) {
 		t.Error("dashboard body does not contain <html")
 	}
 }
+
+func TestDashboardBreakerResetAndModelUnlock(t *testing.T) {
+	env := authEnv(t)
+	token := map[string]string{"X-Proxy-Token": "test-proxy-secret-token"}
+
+	// Auth gate checks.
+	if status, _ := postBody(t, env, "/api/breaker/reset", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("POST /api/breaker/reset without token = %d, want 401", status)
+	}
+	if status, _ := postBody(t, env, "/api/models/unlock", `{}`, nil); status != http.StatusUnauthorized {
+		t.Fatalf("POST /api/models/unlock without token = %d, want 401", status)
+	}
+
+	// Trip breaker and lock a model via 500s.
+	env.Mock.SetScenario(mockupstream.ScenarioError500)
+	hdr := proxyHeaders()
+	hdr["X-Proxy-Token"] = "test-proxy-secret-token"
+	for i := 0; i < 5; i++ {
+		_, _ = postBody(t, env, "/v1/messages", chatBody("claude-opus-4-8"), hdr)
+	}
+
+	_, st := getJSONH(t, env, "/api/status", token)
+	if st["circuitOpen"] != true {
+		t.Fatalf("circuitOpen = %v, want true", st["circuitOpen"])
+	}
+	locks, _ := st["lockedModels"].([]any)
+	if len(locks) != 1 {
+		t.Fatalf("lockedModels = %v, want 1 locked model", st["lockedModels"])
+	}
+
+	// Reset breaker.
+	status, body := postBody(t, env, "/api/breaker/reset", "", token)
+	if status != http.StatusOK {
+		t.Fatalf("POST /api/breaker/reset = %d (%s), want 200", status, body)
+	}
+	_, st = getJSONH(t, env, "/api/status", token)
+	if st["circuitOpen"] != false || st["consecutiveFails"] != float64(0) {
+		t.Errorf("after breaker reset: circuitOpen=%v consecutiveFails=%v", st["circuitOpen"], st["consecutiveFails"])
+	}
+
+	// Unlock model.
+	status, body = postBody(t, env, "/api/models/unlock", `{"model":"claude-opus-4-8"}`, token)
+	if status != http.StatusOK {
+		t.Fatalf("POST /api/models/unlock = %d (%s), want 200", status, body)
+	}
+	_, st = getJSONH(t, env, "/api/status", token)
+	if locksAfter, _ := st["lockedModels"].([]any); len(locksAfter) != 0 {
+		t.Errorf("lockedModels after unlock = %v, want empty", locksAfter)
+	}
+}
