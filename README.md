@@ -14,9 +14,9 @@ compatibility.
 
 ## Start the proxy
 
-Requirements: Go 1.26.5 or later. Docker is optional.
-
 ### Run with Go
+
+Use Go 1.26.5 or later.
 
 ```bash
 git clone https://github.com/Chege-John/agentrouter-proxy-deepseek-fix.git
@@ -24,19 +24,34 @@ cd agentrouter-proxy-deepseek-fix
 go run ./cmd/proxy
 ```
 
-On Windows PowerShell, you can build and run an executable:
+### Run on Windows
+
+Clone the repository once. If you already have a checkout, open PowerShell in
+that folder and go straight to the build command.
 
 ```powershell
 git clone https://github.com/Chege-John/agentrouter-proxy-deepseek-fix.git
 cd agentrouter-proxy-deepseek-fix
+```
+
+Build after cloning or updating the source. Stop any running copy before rebuilding.
+
+```powershell
 go build -o agentrouter-proxy.exe ./cmd/proxy
+```
+
+To start the proxy, run this from the same folder.
+
+```powershell
 .\agentrouter-proxy.exe
 ```
 
-The default address is `http://127.0.0.1:8318`. Local runs read settings from
-environment variables. Docker Compose reads an optional `.env` file.
+The proxy starts with `THINKING_MODE=auto` and `STRIP_THINKING_TAGS=true`
+by default. Set either variable before launching if you want to override it.
 
 ### Run with Docker
+
+From the repository folder, run the Compose build.
 
 ```bash
 docker compose up -d --build
@@ -48,7 +63,8 @@ proxy beyond a trusted local network, set `PROXY_AUTH_TOKEN`.
 
 ## Check that it is running
 
-Open `http://127.0.0.1:8318/health`, or run:
+Open [the dashboard](http://127.0.0.1:8318/) or check the
+[health endpoint](http://127.0.0.1:8318/health) for `"ok": true`.
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8318/health
@@ -114,27 +130,9 @@ Open `http://127.0.0.1:8318/` to view proxy status and manage models.
 - The client generator provides example configurations for common clients.
 - Check-in controls are available when `CHECKIN_WORKDIR` is configured.
 
-Performance summaries cover requests sent through this proxy. They are not
-billing data; use the AgentRouter console for billing.
-
-## API routes
-
-| Method | Route | Purpose |
-|---|---|---|
-| GET | `/health` | Proxy health and status |
-| GET | `/v1/models`, `/models` | Available models |
-| POST | `/v1/chat/completions` | OpenAI Chat Completions |
-| POST | `/v1/messages`, `/messages` | Anthropic Messages |
-| POST | `/v1/responses`, `/v1/responses/compact` | OpenAI Responses |
-| POST | `/v1/completions`, `/v1/embeddings`, `/v1/moderations`, `/v1/rerank`, `/v1/edits` | Additional OpenAI-compatible routes |
-| POST | `/v1/images/generations`, `/v1/images/edits` | Image routes |
-| POST | `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech` | Audio routes |
-| POST | `/v1/alpha/search` | Search |
-| POST | `/v1/messages/count_tokens` | Local token estimate |
-
-Unknown paths return `404`; unsupported methods return `405`. Native Gemini
-`generateContent` routes (`/v1beta/...`) are not supported by this proxy.
-Configure Gemini through a separate provider.
+Performance summaries cover requests sent through this proxy. Direct Gemini
+Neon requests appear only in the provider's own reporting. Use the AgentRouter
+console for billing.
 
 ## Configuration
 
@@ -158,19 +156,8 @@ directly, set variables in your shell.
 | `STRIP_THINKING_TAGS` | `true` | Remove `<think>` tags from OpenAI-format streams |
 | `MAX_CHAT_TOOL_OUTPUT_BYTES` | `48000` | Maximum forwarded tool-output size for Chat Completions |
 
-### Retry behavior
-
-`RETRY_POLICY=legacy` preserves the existing retry behavior. In `bounded`
-mode, `MAX_RETRIES` is a request-wide limit across transport, WAF, reasoning,
-5xx, and eligible early-stream recovery. The retry budget only limits when
-another attempt can start; it does not stop a response or stream that is
-already running.
-
-The proxy passes HTTP 429 responses through immediately. It honors a valid
-`Retry-After` within `RETRY_MAX_DELAY_MS` and returns the upstream response if
-the requested delay is too long or ambiguous. Bounded mode does not follow 307
-or 308 redirects, which avoids silently replaying a POST. Retrying a POST can
-repeat upstream work or billing, so 5xx retries are off by default.
+Bounded retries are opt-in. The budget limits when another attempt can start.
+See the [retry policy reference](docs/phase-4a-retry-policy.md) for details.
 
 ### DeepSeek reasoning errors
 
@@ -191,6 +178,11 @@ When running the binary directly, an unset `INJECT_SYSTEM_PROMPT` uses the
 built-in engineering instruction. Set it to custom text to replace the
 instruction, or set it to an empty value to disable injection. Docker Compose
 disables injection by default unless you set this variable in `.env`.
+
+Windows PowerShell 5.1 removes environment variables assigned an empty string,
+so the built-in instruction still applies in a direct run. PowerShell 7.5 or
+later preserves `$env:INJECT_SYSTEM_PROMPT = ""`.
+[Microsoft's environment variable guide](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables?view=powershell-7.5)
 
 ## Troubleshooting
 
@@ -216,6 +208,7 @@ For race checks, run `go test -race ./...` with CGO and a C compiler enabled.
 
 ## More information
 
+- [API route reference](docs/api-routes.md)
 - [9Router setup guide (Indonesian)](docs/panduan-9router.md)
 - [Original project](https://github.com/trefeon/agentrouter-spoof-proxy)
 
