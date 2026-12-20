@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -204,6 +205,224 @@ func waitPump(t *testing.T, ch chan pumpCall, timeout time.Duration) pumpCall {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 // Non-SSE 200s are pure passthrough: raw bytes, no keepalive/watchdog/EOM.
+func TestPumpSSEResponsesOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, frames, wantError string
+		retry                   bool
+	}{
+		{"initialization only", "event: response.created\ndata: {\"type\":\"response.created\"}\n\n", "empty_stream", true},
+		{"failed", "event: response.failed\ndata: {}\n\n", "response.failed", false},
+		{"incomplete", "data: {\"type\":\"response.incomplete\"}\n\n", "response.incomplete", false},
+		{"truncated after output", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n", "upstream_closed", false},
+		{"event-only tool output", "event: response.function_call_arguments.done\n\n", "upstream_closed", false},
+		{"tool only", "data: {\"type\":\"response.function_call_arguments.done\"}\n\ndata: {\"type\":\"response.completed\"}\n\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &fakeBody{}
+			body.push(tc.frames)
+			body.end()
+			got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true, RetryOnZeroOutput: true})
+			if got.res.Error != tc.wantError || got.res.CanRetry != tc.retry {
+				t.Fatalf("result = %+v, want error %q, retry %t", got.res, tc.wantError, tc.retry)
+			}
+		})
+	}
+}
+
+func TestPumpSSELineEndingsVerbatim(t *testing.T) {
+	for _, separator := range []string{"\n\n", "\r\n\r\n", "\r\r", "\n\r\n", "\r\n\n", "\n\r"} {
+		t.Run(fmt.Sprintf("%q", separator), func(t *testing.T) {
+			wire := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}" + separator + "data: [DONE]" + separator
+			body := &fakeBody{}
+			for i := range len(wire) {
+				body.push(wire[i : i+1])
+			}
+			body.end()
+			got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI})
+			if got.res.Error != "" || got.out != wire {
+				t.Fatalf("result=%+v wire=%q want=%q", got.res, got.out, wire)
+			}
+		})
+	}
+}
+
+func TestPumpSSEAnthropicPartialEvent(t *testing.T) {
+	for _, end := range []error{nil, io.ErrUnexpectedEOF, errors.New("read failed")} {
+		body := &fakeBody{}
+		event := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n"
+		body.push(event)
+		body.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":")
+		if end == nil {
+			body.end()
+		} else {
+			body.fail(end)
+		}
+		got := runPump(t, body, Options{IsSSE: true, Format: StreamAnthropic})
+		want := event + SSEErrorFrame(StreamAnthropic, "truncated_stream")
+		if got.res.Error != "truncated_stream" || got.out != want {
+			t.Fatalf("end=%v result=%+v wire=%q want=%q", end, got.res, got.out, want)
+		}
+	}
+}
+
+func TestFirstOutputIgnoresMetadataAndReasoning(t *testing.T) {
+	const prelude = ": ping\n\ndata: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"hidden\"}\n\n"
+	for _, visible := range []string{"", "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n"} {
+		body := &fakeBody{}
+		body.push(prelude + visible + "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":10}}}\n\n")
+		body.end()
+		got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true})
+		if got.res.Error != "" || (got.res.FirstOutputMs != nil) != (visible != "") {
+			t.Fatalf("visible=%q result=%+v", visible, got.res)
+		}
+	}
+}
+
+func TestFirstOutputForCompletedResponsesSnapshots(t *testing.T) {
+	tests := []struct {
+		name, event, payload string
+	}{
+		{"assistant text", "response.output_item.done", `{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"hello"}]}}`},
+		{"refusal", "response.refusal.done", `{"type":"response.refusal.done","refusal":"cannot help"}`},
+		{"function arguments", "response.function_call_arguments.done", `{"type":"response.function_call_arguments.done","arguments":"{}"}`},
+		{"audio transcript", "response.output_audio_transcript.done", `{"type":"response.output_audio_transcript.done","text":"spoken words"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &fakeBody{}
+			body.push("event: " + tt.event + "\ndata: " + tt.payload + "\n\nevent: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+			body.end()
+			got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true})
+			if got.res.Error != "" || got.res.FirstOutputMs == nil {
+				t.Fatalf("snapshot was not measured as useful output: %+v", got.res)
+			}
+		})
+	}
+}
+
+func TestContentPartDoneBeforeDoneIsNotEmpty(t *testing.T) {
+	body := &fakeBody{}
+	body.push("event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"part\":{\"type\":\"output_text\",\"text\":\"answer\"}}\n\ndata: [DONE]\n\n")
+	body.end()
+	got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true})
+	if got.res.Error != "" || got.res.EmptyOutput || got.res.FirstOutputMs == nil || !strings.Contains(got.out, "answer") {
+		t.Fatalf("visible content-part snapshot was treated as empty: %+v output=%q", got.res, got.out)
+	}
+}
+
+type advancingFlushWriter struct {
+	*fakeResponseWriter
+	offset *atomic.Int64
+}
+
+type failedFlushWriter struct{ *fakeResponseWriter }
+
+func (w *failedFlushWriter) FlushError() error { return errors.New("flush failed") }
+
+func (w *advancingFlushWriter) Flush() {
+	w.fakeResponseWriter.Flush()
+	w.offset.Add(270)
+}
+
+func TestFirstOutputClockStartsAfterSuccessfulFlush(t *testing.T) {
+	base := time.Unix(100, 0)
+	var offset atomic.Int64
+	w := &advancingFlushWriter{fakeResponseWriter: &fakeResponseWriter{}, offset: &offset}
+	body := io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\"}\n\n"))
+	got := PumpSSE(context.Background(), w, body, Options{
+		IsSSE: true, Responses: true, Format: StreamOpenAI, RequestStart: base,
+		now: func() time.Time { return base.Add(time.Duration(offset.Load()) * time.Millisecond) },
+	})
+	if got.Error != "" || got.FirstOutputMs == nil || *got.FirstOutputMs != 270 {
+		t.Fatalf("first output should be recorded at successful flush, got %+v", got)
+	}
+}
+
+func TestFirstOutputIsMissingWhenFirstFlushFails(t *testing.T) {
+	body := io.NopCloser(strings.NewReader("data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\"}\n\n"))
+	got := PumpSSE(context.Background(), &failedFlushWriter{fakeResponseWriter: &fakeResponseWriter{}}, body,
+		Options{IsSSE: true, Responses: true, Format: StreamOpenAI})
+	if got.Error != "client_write_failed" || got.FirstOutputMs != nil {
+		t.Fatalf("failed flush should not record first output: %+v", got)
+	}
+}
+
+func TestPumpSSEAnthropicMetadataAndOutput(t *testing.T) {
+	for _, content := range []string{
+		"",
+		"data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}}\n\n",
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"think\"}}\n\n",
+		"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+	} {
+		wire := "data: {\"type\":\"message_start\"}\n\n" + content + "data: {\"type\":\"message_stop\"}\n\n"
+		body := &fakeBody{}
+		body.push(wire)
+		body.end()
+		got := runPump(t, body, Options{IsSSE: true, Format: StreamAnthropic})
+		wantError := ""
+		if content == "" {
+			wantError = "empty_stream"
+		}
+		if got.res.Error != wantError || got.out != wire {
+			t.Fatalf("result=%+v wire=%q want=%q err=%q", got.res, got.out, wire, wantError)
+		}
+	}
+}
+
+func TestPumpSSEIncludesPreHeaderTime(t *testing.T) {
+	body := &fakeBody{}
+	body.push("data: {\"type\":\"response.completed\"}\n\n")
+	body.end()
+	got := runPump(t, body, Options{
+		IsSSE: true, Responses: true, Format: StreamOpenAI,
+		RequestStart: time.Now().Add(-2 * time.Second),
+	})
+	if got.res.DurationMs < 2000 {
+		t.Fatalf("duration = %dms, want at least 2000ms", got.res.DurationMs)
+	}
+}
+
+func TestPumpSSEResponsesTerminalAcrossCRLFChunks(t *testing.T) {
+	body := &fakeBody{}
+	first := "event: response.completed\r"
+	second := "\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":2}}}\r\n\r"
+	body.push(first)
+	body.push(second)
+	body.push("\n")
+	body.fail(io.ErrUnexpectedEOF)
+	got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true, RetryOnZeroOutput: true})
+	if got.res.StatusCode != 200 || got.res.TokensOut != 2 || got.out != first+second+"\n" {
+		t.Fatalf("result = %+v, output = %q", got.res, got.out)
+	}
+}
+
+func TestPumpSSEResponsesPreludeLimit(t *testing.T) {
+	body := &fakeBody{}
+	event := "data: {\"type\":\"response.created\",\"metadata\":\"" + strings.Repeat("x", 1000) + "\"}\n\n"
+	count := maxSSEPreludeBytes/len(event) + 1
+	for i := 0; i < count; i++ {
+		body.push(event)
+	}
+	body.fail(io.ErrUnexpectedEOF)
+	got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true, RetryOnZeroOutput: true})
+	if got.res.CanRetry || got.res.Error != "upstream_closed" || strings.Count(got.out, event) != count {
+		t.Fatalf("result = %+v, output length = %d", got.res, len(got.out))
+	}
+}
+
+func TestPumpSSEFrameLimit(t *testing.T) {
+	body := &fakeBody{}
+	part := strings.Repeat("x", 1024)
+	for i := 0; i <= maxSSEFrameBytes/len(part); i++ {
+		body.push(part)
+	}
+	body.end()
+	got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, Responses: true, RetryOnZeroOutput: true})
+	if got.res.Error != "sse_frame_too_large" || got.res.CanRetry || strings.Contains(got.out, part) {
+		t.Fatalf("result = %+v, output length = %d", got.res, len(got.out))
+	}
+}
+
 func TestPumpSSEPassthroughClean200(t *testing.T) {
 	body := &fakeBody{}
 	body.push("hello ")
@@ -241,8 +460,8 @@ func TestPumpSSEKeepaliveWhileSilent(t *testing.T) {
 	time.Sleep(150 * time.Millisecond) // ~5 keepalive ticks with no upstream data
 	body.end()
 	got := waitPump(t, ch, 3*time.Second)
-	if got.res.StatusCode != 200 {
-		t.Errorf("StatusCode = %d, want 200", got.res.StatusCode)
+	if got.res.StatusCode != 502 || got.res.Error != "empty_stream" {
+		t.Errorf("result = %+v, want empty stream failure", got.res)
 	}
 	if !strings.Contains(got.out, ":\n\n") {
 		t.Errorf("expected keepalive frames, got %q", got.out)
@@ -411,6 +630,80 @@ func TestPumpSSEMidThinkSpanEnd(t *testing.T) {
 	}
 }
 
+func TestPumpSSEPartialThinkingTagErrorIsFramed(t *testing.T) {
+	for _, readErr := range []error{nil, io.ErrUnexpectedEOF, errors.New("read failed")} {
+		body := &fakeBody{}
+		complete := "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"}}]}\n\n"
+		body.push(complete)
+		body.push("data: {\"choices\":[{\"delta\":{\"content\":\"<thi")
+		if readErr == nil {
+			body.end()
+		} else {
+			body.fail(readErr)
+		}
+		got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, StripThinkingTags: true})
+		want := complete + SSEErrorFrame(StreamOpenAI, "truncated_stream")
+		if got.res.Error != "truncated_stream" || got.out != want {
+			t.Fatalf("read error=%v result=%+v output=%q, want %q", readErr, got.res, got.out, want)
+		}
+	}
+}
+
+func TestPumpSSEThinkingTagsOnlyChangedInChatText(t *testing.T) {
+	cases := []struct {
+		name   string
+		frames []string
+		want   string
+	}{
+		{"tool arguments", []string{
+			"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"fileText\\\":\\\"<think>example</think>\\\"}\"}}]}}]}\n\n",
+			"data: [DONE]\n\n",
+		}, "<think>example</think>"},
+		{"opening tag split across events", []string{
+			"data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"nk>private</think>visible\"}}]}\n\n",
+			"data: [DONE]\n\n",
+		}, "visible"},
+		{"closing tag split across events", []string{
+			"data: {\"choices\":[{\"delta\":{\"content\":\"<think>private</thi\"}}]}\n\n",
+			"data: {\"choices\":[{\"delta\":{\"content\":\"nk>visible\"}}]}\n\n",
+			"data: [DONE]\n\n",
+		}, "visible"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &fakeBody{}
+			wire := strings.Join(tc.frames, "")
+			for i := range len(wire) {
+				body.push(wire[i : i+1])
+			}
+			body.end()
+			got := runPump(t, body, Options{IsSSE: true, Format: StreamOpenAI, StripThinkingTags: true})
+			if got.res.Error != "" || !strings.Contains(got.out, tc.want) {
+				t.Fatalf("result=%+v output=%q", got.res, got.out)
+			}
+			if tc.name == "tool arguments" && !strings.Contains(got.out, "<think>example</think>") {
+				t.Fatalf("tool argument changed: %q", got.out)
+			}
+			if tc.name != "tool arguments" && strings.Contains(got.out, "private") {
+				t.Fatalf("thinking text leaked: %q", got.out)
+			}
+		})
+	}
+}
+
+func TestPumpSSEResponsesDoesNotReplayInterruptedThinking(t *testing.T) {
+	body := &fakeBody{}
+	body.push("<think>hidden")
+	body.fail(io.ErrUnexpectedEOF)
+	got := runPump(t, body, Options{
+		IsSSE: true, Format: StreamOpenAI, Responses: true, StripThinkingTags: true, RetryOnZeroOutput: true,
+	})
+	if got.res.CanRetry || got.res.Error != "upstream_closed" || strings.Contains(got.out, "hidden") {
+		t.Fatalf("result=%+v output=%q", got.res, got.out)
+	}
+}
+
 // Comment-only keepalive lines are not data: the stream is reported empty.
 func TestPumpSSEEmptySSE(t *testing.T) {
 	body := &fakeBody{}
@@ -419,11 +712,8 @@ func TestPumpSSEEmptySSE(t *testing.T) {
 	sink := &logSink{}
 	o := Options{IsSSE: true, Format: StreamAnthropic, Log: sink.log}
 	got := runPump(t, body, o)
-	if got.res.StatusCode != 200 {
-		t.Errorf("StatusCode = %d, want 200", got.res.StatusCode)
-	}
-	if !got.res.EmptyOutput {
-		t.Error("EmptyOutput = false, want true")
+	if got.res.StatusCode != 502 || got.res.Error != "empty_stream" || !got.res.EmptyOutput {
+		t.Errorf("result = %+v, want empty_stream failure", got.res)
 	}
 	if !sink.has("EMPTY SSE STREAM") {
 		t.Errorf("expected EMPTY SSE STREAM log, got %v", sink.msgs)
@@ -505,8 +795,8 @@ func TestPumpSSEMultiByteUTF8NearThinkTags(t *testing.T) {
 		Log:               func(string) {},
 	}
 	got := runPump(t, body, o)
-	if got.res.StatusCode != 200 {
-		t.Errorf("StatusCode = %d, want 200", got.res.StatusCode)
+	if got.res.StatusCode != 502 || got.res.Error != "empty_stream" {
+		t.Errorf("result = %+v, want empty stream failure for unframed bytes", got.res)
 	}
 	if got.out != "你好世界" {
 		t.Errorf("output = %q, want %q", got.out, "你好世界")

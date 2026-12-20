@@ -2,9 +2,34 @@ package proxy
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func FuzzFrameClassifierChunkBoundaries(f *testing.F) {
+	f.Add([]byte("event: response.completed\r\ndata: {\"type\":\r\ndata: \"response.completed\"}\r\n\r\n"), uint8(1))
+	f.Add([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"こんにちは\"}}]}\n\ndata: [DONE]\n\n"), uint8(7))
+	f.Add([]byte(": ping\r\revent: error\rdata: {\r\rdata: {\"choices\":["), uint8(2))
+	f.Fuzz(func(t *testing.T, stream []byte, width uint8) {
+		if len(stream) > 64<<10 {
+			t.Skip()
+		}
+		whole := NewFrameClassifier(nil, nil)
+		whole.Analyze(stream)
+		whole.Flush()
+
+		fragmented := NewFrameClassifier(nil, nil)
+		size := int(width) + 1
+		for offset := 0; offset < len(stream); offset += size {
+			fragmented.Analyze(stream[offset:min(offset+size, len(stream))])
+		}
+		fragmented.Flush()
+		if !reflect.DeepEqual(whole, fragmented) {
+			t.Fatalf("classifier changed with chunk size %d\nwhole: %+v\nfragmented: %+v", size, whole, fragmented)
+		}
+	})
+}
 
 // classifierRecorder captures the classifier callbacks.
 type classifierRecorder struct {
@@ -46,6 +71,37 @@ func TestFrameClassifierDone(t *testing.T) {
 	}
 	if rec.stopCount != 1 {
 		t.Errorf("onMessageStop called %d times, want 1", rec.stopCount)
+	}
+}
+
+func TestFrameClassifierUsefulResponsesSnapshots(t *testing.T) {
+	tests := []struct {
+		name, event, data string
+		useful            bool
+	}{
+		{"completed assistant text", "response.output_item.done", `{"item":{"type":"message","content":[{"type":"output_text","text":"hello"}]}}`, true},
+		{"completed content part", "response.content_part.done", `{"part":{"type":"output_text","text":"hello"}}`, true},
+		{"completed full response snapshot", "response.completed", `{"response":{"output":[{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}`, true},
+		{"completed refusal", "response.output_item.done", `{"item":{"type":"message","content":[{"type":"refusal","refusal":"cannot help"}]}}`, true},
+		{"completed standalone refusal", "response.refusal.done", `{"refusal":"cannot help"}`, true},
+		{"completed audio transcript", "response.output_audio_transcript.done", `{"text":"spoken words"}`, true},
+		{"audio data", "response.output_audio.done", `{"audio":"AQID"}`, true},
+		{"completed function arguments", "response.function_call_arguments.done", `{"arguments":"{}"}`, true},
+		{"completed MCP arguments", "response.mcp_call_arguments.done", `{"arguments":"{\"ok\":true}"}`, true},
+		{"completed named tool", "response.output_item.done", `{"item":{"type":"function_call","name":"edit_file","arguments":""}}`, true},
+		{"empty message", "response.output_item.done", `{"item":{"type":"message","content":[]}}`, false},
+		{"empty tool arguments", "response.function_call_arguments.done", `{"arguments":""}`, false},
+		{"reasoning only", "response.reasoning_text.done", `{"text":"hidden"}`, false},
+		{"metadata only", "response.created", `{"response":{"id":"r1"}}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewFrameClassifier(nil, nil)
+			c.Analyze([]byte("event: " + tt.event + "\ndata: " + tt.data + "\n\n"))
+			if c.usefulOutput != tt.useful {
+				t.Fatalf("usefulOutput = %v, want %v", c.usefulOutput, tt.useful)
+			}
+		})
 	}
 }
 
@@ -284,7 +340,7 @@ func TestFrameClassifierCarryAcrossManyCalls(t *testing.T) {
 		t.Error("SawDataEvent() = false after byte-at-a-time feeding")
 	}
 	c.Flush()
-	if c.carry != "" {
+	if len(c.carry) != 0 {
 		t.Errorf("carry not drained after Flush: %q", c.carry)
 	}
 }

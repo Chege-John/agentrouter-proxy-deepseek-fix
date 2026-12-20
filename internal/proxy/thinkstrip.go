@@ -2,138 +2,80 @@ package proxy
 
 import "bytes"
 
-var (
-	thinkOpenTag  = []byte("<think>")
-	thinkCloseTag = []byte("</think>")
+const (
+	thinkOpenTag  = "<think>"
+	thinkCloseTag = "</think>"
 )
 
-// ThinkStripper removes `<think>…</think>` spans at the byte level, ported
-// verbatim from the stream.mjs state machine (l.251-300). It is only used
-// when stripThinkingTags && streamFormat == openai (the caller decides):
-// OpenAI clients cannot render thinking blocks, while Anthropic-protocol
-// harness clients support thinking natively.
-//
-// Raw bytes are never decoded and re-encoded, so multi-byte UTF-8 is never
-// corrupted. Spans split across TCP chunks are detected via an up-to-6-byte
-// trailing holdback (tagPrefixPending); a span still open at stream end is
-// unterminated and the caller must fail with 502 without forwarding the
-// withheld bytes. Resolved spans may be split across multiple Process calls.
+// ThinkStripper removes literal thinking spans while preserving other bytes.
+// Only a possible prefix of the next tag is retained across reads.
 type ThinkStripper struct {
-	insideThinkTag   bool
-	thinkBuf         []byte
-	tagPrefixPending []byte
+	insideThinkTag bool
+	pending        [len(thinkCloseTag) - 1]byte
+	pendingLen     int
 }
 
-// NewThinkStripper returns a stripper with no pending state.
 func NewThinkStripper() *ThinkStripper {
 	return &ThinkStripper{}
 }
 
-// Process feeds one upstream chunk through the state machine and returns the
-// bytes that may be forwarded to the client. Chunks without a tag boundary
-// pass through untouched (possibly minus a held-back tag prefix); the returned
-// slice must not be retained past the next call.
+// Process returns the visible bytes from chunk without modifying chunk.
 func (t *ThinkStripper) Process(chunk []byte) []byte {
-	buf := chunk
-	if len(t.tagPrefixPending) > 0 {
-		buf = make([]byte, 0, len(t.tagPrefixPending)+len(chunk))
-		buf = append(buf, t.tagPrefixPending...)
-		buf = append(buf, chunk...)
-		t.tagPrefixPending = nil
+	if len(chunk) == 0 {
+		return nil
 	}
-	if t.insideThinkTag || bytes.Contains(buf, thinkOpenTag) {
-		t.thinkBuf = append(t.thinkBuf, buf...)
-		out := make([][]byte, 0, 2)
-		pos := 0
-		for {
-			if t.insideThinkTag {
-				endIdx := bytes.Index(t.thinkBuf[pos:], thinkCloseTag)
-				if endIdx == -1 {
-					break
-				}
-				endIdx += pos
-				t.insideThinkTag = false
-				pos = endIdx + len(thinkCloseTag)
-			} else {
-				startIdx := bytes.Index(t.thinkBuf[pos:], thinkOpenTag)
-				if startIdx == -1 {
-					out = append(out, t.thinkBuf[pos:])
-					pos = len(t.thinkBuf)
-					break
-				}
-				startIdx += pos
-				out = append(out, t.thinkBuf[pos:startIdx])
-				t.insideThinkTag = true
-				pos = startIdx + len(thinkOpenTag)
-			}
-		}
+	if t.pendingLen > 0 {
+		chunk = append(bytes.Clone(t.pending[:t.pendingLen]), chunk...)
+		t.pendingLen = 0
+	}
+	var visible []byte
+	for len(chunk) > 0 {
+		tag := thinkOpenTag
 		if t.insideThinkTag {
-			// Unresolved span: retain only the unclosed `<think>` bytes;
-			// forward the clean prefix (text before the span).
-			spanStart := bytes.Index(t.thinkBuf, thinkOpenTag)
-			if spanStart == -1 {
-				spanStart = 0
-			}
-			t.thinkBuf = append([]byte(nil), t.thinkBuf[spanStart:]...)
-			if len(out) > 0 {
-				return joinBytes(out)
-			}
-			return nil
+			tag = thinkCloseTag
 		}
-		t.thinkBuf = nil
-		return joinBytes(out)
-	}
-	// No tag boundary in this chunk: forward it, but hold back up to 6
-	// trailing bytes that could be the prefix of a `<think>` tag split across
-	// TCP chunks (e.g. `...<thi` | `nk>SECRET response...`) so the tag is
-	// still detected and stripped on the next chunk. A held prefix that never
-	// completes materializes on the following chunk unchanged.
-	hold := 0
-	for l := 6; l >= 1; l-- {
-		if len(buf) >= l && bytes.Equal(buf[len(buf)-l:], thinkOpenTag[:l]) {
-			hold = l
+		start := bytes.Index(chunk, []byte(tag))
+		if start < 0 {
+			// A tag can start near the end of this chunk and finish in the next.
+			for n := min(len(chunk), len(tag)-1); n > 0; n-- {
+				if bytes.Equal(chunk[len(chunk)-n:], []byte(tag[:n])) {
+					t.pendingLen = copy(t.pending[:], chunk[len(chunk)-n:])
+					chunk = chunk[:len(chunk)-n]
+					break
+				}
+			}
+			if !t.insideThinkTag {
+				if len(visible) == 0 {
+					return chunk
+				}
+				visible = append(visible, chunk...)
+			}
 			break
 		}
+		if !t.insideThinkTag {
+			visible = append(visible, chunk[:start]...)
+		}
+		chunk = chunk[start+len(tag):]
+		t.insideThinkTag = !t.insideThinkTag
 	}
-	if hold > 0 {
-		t.tagPrefixPending = append([]byte(nil), buf[len(buf)-hold:]...)
-		return buf[:len(buf)-hold]
-	}
-	return buf
+	return visible
 }
 
-// Unterminated reports whether an unclosed `<think>` span is still buffered
-// (thinkBuf non-empty): the stream must not be reported as a clean 200 while
-// withheld bytes were never forwarded.
+// Unterminated reports whether a thinking span has opened but has yet to close.
 func (t *ThinkStripper) Unterminated() bool {
-	return len(t.thinkBuf) > 0
+	return t.insideThinkTag
 }
 
-// Flush handles a clean stream end. If a `<think>` span is still open it
-// returns (nil, true), the caller must 502 and never leak the withheld
-// bytes. Otherwise it returns any held-back tag prefix (which never completed
-// into a real tag, so it is legitimate content) and false.
+// Flush releases an incomplete opening tag as literal text. An open span
+// remains a truncation error and its contents are discarded.
 func (t *ThinkStripper) Flush() (forward []byte, unterminated bool) {
-	if len(t.thinkBuf) > 0 {
+	if t.insideThinkTag {
 		return nil, true
 	}
-	if len(t.tagPrefixPending) > 0 {
-		f := t.tagPrefixPending
-		t.tagPrefixPending = nil
-		return f, false
+	forward = bytes.Clone(t.pending[:t.pendingLen])
+	t.pendingLen = 0
+	if len(forward) == 0 {
+		return nil, false
 	}
-	return nil, false
-}
-
-// joinBytes concatenates the forwarded parts into one fresh slice.
-func joinBytes(parts [][]byte) []byte {
-	n := 0
-	for _, p := range parts {
-		n += len(p)
-	}
-	out := make([]byte, 0, n)
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
+	return forward, false
 }

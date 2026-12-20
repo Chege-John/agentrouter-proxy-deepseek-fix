@@ -17,21 +17,30 @@ const (
 
 // Entry is one proxied-request record.
 type Entry struct {
-	Time       time.Time `json:"time"`
-	Level      Level     `json:"level"`
-	Path       string    `json:"path"`
-	Model      string    `json:"model"`
-	Format     string    `json:"format"` // "openai" | "anthropic" | ""
-	Status     int       `json:"status"`
-	DurationMs int64     `json:"durationMs"`
-	TokensIn   int       `json:"tokensIn"`
-	TokensOut  int       `json:"tokensOut"`
-	CacheRead  int       `json:"cacheRead"`
-	CacheWrite int       `json:"cacheWrite"`
-	Reasoning  int       `json:"reasoning"`
-	ReqBytes   int       `json:"reqBytes"`
-	Attempts   int       `json:"attempts"`
-	Error      string    `json:"error"`
+	Time                time.Time      `json:"time"`
+	Level               Level          `json:"level"`
+	Path                string         `json:"path"`
+	Model               string         `json:"model"`
+	Format              string         `json:"format"` // "openai" | "anthropic" | ""
+	Status              int            `json:"status"`
+	DurationMs          int64          `json:"durationMs"`
+	TokensIn            int            `json:"tokensIn"`
+	TokensOut           int            `json:"tokensOut"`
+	CacheRead           int            `json:"cacheRead"`
+	CacheWrite          int            `json:"cacheWrite"`
+	Reasoning           int            `json:"reasoning"`
+	ReqBytes            int            `json:"reqBytes"`
+	Attempts            int            `json:"attempts"`
+	Error               string         `json:"error"`
+	ErrorDeliveryFailed bool           `json:"errorDeliveryFailed,omitempty"`
+	Generation          bool           `json:"generation,omitempty"`
+	Streaming           bool           `json:"streaming,omitempty"`
+	Outcome             string         `json:"outcome,omitempty"`
+	FirstOutputMs       *int64         `json:"firstOutputMs,omitempty"`
+	Retries             RetryCounts    `json:"-"`
+	RetryReasons        map[string]int `json:"retryReasons,omitempty"`
+	RetryDenied         string         `json:"retryDenied,omitempty"`
+	Interrupted         bool           `json:"interrupted,omitempty"`
 }
 
 // Store is a mutex-guarded ring buffer of the most recent entries.

@@ -29,6 +29,10 @@ func UsageFromFrame(data []byte) Usage {
 	if err := json.Unmarshal(data, &parsed); err != nil || parsed == nil {
 		return Usage{}
 	}
+	return usageFromPayload(parsed)
+}
+
+func usageFromPayload(parsed map[string]any) Usage {
 	var u Usage
 	if msg, ok := parsed["message"].(map[string]any); ok {
 		if usage, ok := msg["usage"].(map[string]any); ok {
@@ -50,9 +54,17 @@ func UsageFromFrame(data []byte) Usage {
 // Anthropic message usage, OpenAI completion usage, or OpenAI Responses usage.
 // Missing or null fields count 0.
 func UsageFromBody(body []byte) Usage {
+	usage, _ := summarizeResponseBody(body, false)
+	return usage
+}
+
+func summarizeResponseBody(body []byte, responses bool) (Usage, string) {
 	var parsed map[string]any
-	if err := json.Unmarshal(body, &parsed); err != nil || parsed == nil {
-		return Usage{}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		if json.Valid(body) {
+			return Usage{}, ""
+		}
+		return Usage{}, "invalid_json_response"
 	}
 	var u Usage
 	if resp, ok := parsed["response"].(map[string]any); ok {
@@ -63,7 +75,17 @@ func UsageFromBody(body []byte) Usage {
 	if usage, ok := parsed["usage"].(map[string]any); ok {
 		u.add(usage)
 	}
-	return u
+	if responses {
+		status, _ := parsed["status"].(string)
+		switch status {
+		case "failed", "incomplete", "cancelled", "canceled":
+			return u, "response." + status
+		}
+	}
+	if parsed["error"] != nil {
+		return u, "error"
+	}
+	return u, ""
 }
 
 // add accumulates one usage object. Anthropic names the cache fields

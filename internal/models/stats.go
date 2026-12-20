@@ -70,11 +70,11 @@ func (r *Recorder) Start(modelID string) {
 
 // Result records one request outcome, same rules as recordModelResult:
 //
-//   2xx and no error counts as success
-//   error, >=400 or emptyOutput counts as failure
-//   emptyOutput increments emptyOutputs, wafBlock increments wafBlocks
-//   429 increments rateLimits, >=500 increments upstreamErrors
-//   durationMs >= slowResponseMs increments slowResponses
+//	2xx and no error counts as success
+//	error, >=400 or emptyOutput counts as failure
+//	emptyOutput increments emptyOutputs, wafBlock increments wafBlocks
+//	429 increments rateLimits, >=500 increments upstreamErrors
+//	durationMs >= slowResponseMs increments slowResponses
 //
 // totalMs, maxMs and totalChunks are accumulated, lastStatus and lastError
 // are updated.
@@ -96,11 +96,10 @@ func (r *Recorder) Result(modelID string, args ResultArgs) {
 	}
 	s.TotalChunks += int64(args.Chunks)
 
-	if args.StatusCode >= 200 && args.StatusCode < 300 && args.Error == "" {
-		s.Successes++
-	}
 	if args.Error != "" || args.StatusCode >= 400 || args.EmptyOutput {
 		s.Failures++
+	} else if args.StatusCode >= 200 && args.StatusCode < 300 {
+		s.Successes++
 	}
 	if args.EmptyOutput {
 		s.EmptyOutputs++

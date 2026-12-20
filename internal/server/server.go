@@ -262,6 +262,7 @@ func (s *Server) mux() http.Handler {
 	mux.HandleFunc("GET /api/mode", s.handleDashModeGet)
 	mux.HandleFunc("POST /api/mode", s.handleDashModeSet)
 	mux.HandleFunc("GET /api/logs", s.handleDashLogs)
+	mux.HandleFunc("GET /api/performance", s.handleDashPerformance)
 	mux.HandleFunc("POST /api/breaker/reset", s.handleDashBreakerReset)
 	mux.HandleFunc("POST /api/models/unlock", s.handleDashModelsUnlock)
 	mux.HandleFunc("GET /api/checkin/status", s.handleCheckinStatus)

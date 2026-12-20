@@ -11,6 +11,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +40,8 @@ func defaultConfig(mock *mockupstream.MockUpstream) *config.Config {
 		SSEIdleTimeoutMs: 600000, SSEChunkTimeoutMs: 30000,
 		BodyUploadTimeoutMs: 60000, SlowResponseMs: 30000,
 		WarmupIntervalMs: 600000, DiscoveryIntervalMs: 600000,
-		MaxRetries: 1, RetryDelayMs: 10, RetryOn5xx: false,
+		MaxRetries: 1, RetryDelayMs: 10, RetryPolicy: "legacy",
+		RetryBudgetMs: 180000, RetryMaxDelayMs: 10000, RetryOn5xx: false,
 		StripThinkingTags: true, ModelsCSV: "claude-opus-4-8,claude-opus-5,deepseek-v4-flash,glm-5.3,gpt-5.6-sol",
 		LogLevel: "info",
 	}
@@ -720,6 +723,100 @@ func TestThreeParallelSSEStreams(t *testing.T) {
 		}
 	}
 	waitActiveStreams(t, env, int64(before))
+}
+
+func TestDashboardAndHealthDuring32Streams(t *testing.T) {
+	const count = 32
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+			_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+	env := newEnv(t, func(cfg *config.Config) {
+		cfg.TargetPort = upstream.Listener.Addr().(*net.TCPAddr).Port
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	transport := &http.Transport{DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	type streamResult struct {
+		resp   *http.Response
+		cancel context.CancelFunc
+		err    error
+	}
+	var before, active, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	beforeGoroutines := runtime.NumGoroutine()
+	ready := make(chan streamResult, count)
+	for range count {
+		go func() {
+			streamCtx, cancelStream := context.WithCancel(ctx)
+			req, err := http.NewRequestWithContext(streamCtx, http.MethodPost, env.BaseURL+"/v1/messages", strings.NewReader(chatBody("")))
+			if err != nil {
+				ready <- streamResult{cancel: cancelStream, err: err}
+				return
+			}
+			for key, value := range proxyHeaders() {
+				req.Header.Set(key, value)
+			}
+			resp, err := client.Do(req)
+			ready <- streamResult{resp: resp, cancel: cancelStream, err: err}
+		}()
+	}
+	streams := make([]streamResult, 0, count)
+	for range count {
+		stream := <-ready
+		defer stream.cancel()
+		if stream.err != nil {
+			t.Fatal(stream.err)
+		}
+		defer stream.resp.Body.Close()
+		if stream.resp.StatusCode != http.StatusOK {
+			t.Fatalf("stream status=%d", stream.resp.StatusCode)
+		}
+		streams = append(streams, stream)
+	}
+	if active := health(t, env)["activeStreams"]; active != float64(count) {
+		t.Fatalf("activeStreams=%v, want %d", active, count)
+	}
+	start := time.Now()
+	dashboard := request(t, env, http.MethodGet, "/", "", nil)
+	if body := readBody(t, dashboard); dashboard.StatusCode != http.StatusOK || !strings.Contains(string(body), "<html") {
+		t.Fatalf("dashboard status=%d", dashboard.StatusCode)
+	}
+	dashboardTime := time.Since(start)
+	if status, summary := getJSON(t, env, "/api/performance"); status != http.StatusOK || len(summary["models"].([]any)) != 0 {
+		t.Fatalf("in-progress requests should not appear in performance, status=%d summary=%v", status, summary)
+	}
+	runtime.ReadMemStats(&active)
+	activeGoroutines := runtime.NumGoroutine()
+	for _, stream := range streams {
+		stream.cancel()
+		_ = stream.resp.Body.Close()
+	}
+	waitActiveStreams(t, env, 0)
+	if status, summary := getJSON(t, env, "/api/performance"); status != http.StatusOK || len(summary["models"].([]any)) != 1 ||
+		summary["models"].([]any)[0].(map[string]any)["clientFailures"] != float64(count) {
+		t.Fatalf("cancellation summary status=%d summary=%v", status, summary)
+	}
+	runtime.ReadMemStats(&after)
+	t.Logf("dashboard=%s heap bytes before/active/after=%d/%d/%d goroutines=%d/%d/%d",
+		dashboardTime, before.HeapAlloc, active.HeapAlloc, after.HeapAlloc,
+		beforeGoroutines, activeGoroutines, runtime.NumGoroutine())
 }
 
 func TestSequentialRequestsNoLeak(t *testing.T) {
@@ -1506,6 +1603,29 @@ func Test5xxRetriedWhenRetryOn5xx(t *testing.T) {
 	}
 }
 
+func TestRetryPolicyBoundedAttemptCapAndLogEntry(t *testing.T) {
+	env := newEnv(t, func(c *config.Config) {
+		c.RetryPolicy = "bounded"
+		c.MaxRetries = 0
+		c.RetryDelayMs = 0
+		c.RetryOn5xx = true
+	})
+	env.Mock.SetScenario(mockupstream.ScenarioError503)
+	status, body := postBody(t, env, "/v1/chat/completions", chatBody(""), proxyHeaders())
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "NoChannelError") || env.Mock.PostCount() != 1 {
+		t.Fatalf("status=%d body=%q upstream calls=%d; want one unchanged 503", status, body, env.Mock.PostCount())
+	}
+	logStatus, logPayload := getJSON(t, env, "/api/logs")
+	entries, _ := logPayload["entries"].([]any)
+	if logStatus != http.StatusOK || len(entries) != 1 {
+		t.Fatalf("log status=%d payload=%v", logStatus, logPayload)
+	}
+	entry := entries[0].(map[string]any)
+	if entry["attempts"] != float64(1) || entry["retryDenied"] != "attempt_limit" {
+		t.Fatalf("retry telemetry = %v; want one attempt and attempt_limit", entry)
+	}
+}
+
 // ── Dashboard API ─────────────────────────────────────────────────────────────
 
 // getJSONH performs a GET with extra headers and decodes the JSON body.
@@ -1669,6 +1789,15 @@ func TestDashboardModeSet(t *testing.T) {
 func TestDashboardLogs(t *testing.T) {
 	env := authEnv(t)
 	token := map[string]string{"X-Proxy-Token": "test-proxy-secret-token"}
+	if status, _ := getJSON(t, env, "/api/performance"); status != http.StatusUnauthorized {
+		t.Fatalf("performance status without token = %d", status)
+	}
+	if status, _ := getJSONH(t, env, "/api/performance", map[string]string{"X-Proxy-Token": "wrong"}); status != http.StatusUnauthorized {
+		t.Fatalf("performance status with wrong token = %d", status)
+	}
+	if status, payload := getJSONH(t, env, "/api/performance", token); status != http.StatusOK || len(payload["models"].([]any)) != 0 {
+		t.Fatalf("initial performance status=%d body=%v", status, payload)
+	}
 
 	status, _ := getJSON(t, env, "/api/logs")
 	if status != http.StatusUnauthorized {
@@ -1701,6 +1830,16 @@ func TestDashboardLogs(t *testing.T) {
 	first, _ := entries[0].(map[string]any)
 	if first["status"] != float64(200) || first["level"] != "info" {
 		t.Errorf("newest entry = %v, want info with status 200", first)
+	}
+	status, summary := getJSONH(t, env, "/api/performance", token)
+	models, _ := summary["models"].([]any)
+	if status != http.StatusOK || len(models) != 1 {
+		t.Fatalf("performance status=%d body=%v", status, summary)
+	}
+	model := models[0].(map[string]any)
+	if model["successRate"] != float64(1) || model["requests"] != float64(1) ||
+		model["firstOutput"].(map[string]any)["samples"] != float64(1) {
+		t.Fatalf("unexpected performance summary %v", model)
 	}
 
 	// The error filter must exclude the info entry.

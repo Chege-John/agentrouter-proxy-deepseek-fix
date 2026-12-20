@@ -48,7 +48,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -66,6 +65,7 @@ const (
 // is not used by the pump itself.
 type Options struct {
 	IsSSE             bool
+	Responses         bool
 	Format            StreamFormat
 	ChunkTimeout      time.Duration
 	IdleTimeout       time.Duration
@@ -73,10 +73,18 @@ type Options struct {
 	StripThinkingTags bool
 	KeepaliveInterval time.Duration // 0 → 10s
 	RetryOnZeroOutput bool
-	RequestStart      time.Time // wall-clock start of the proxy request (for CLIENT CANCELED elapsed)
+	RetryDeniedReason string    // disables replay while preserving a diagnosable terminal result
+	OnRetryDenied     func()    // called before the terminal stream event is committed
+	RequestStart      time.Time // Start of the client request, including upstream wait and retries.
+	now               func() time.Time
 	Log               func(msg string)
 	LogDebug          func(format string, args ...any)
 }
+
+const (
+	maxSSEFrameBytes   = 4 << 20
+	maxSSEPreludeBytes = 512 << 10
+)
 
 // Result is the outcome of a streamed response, mirroring the object pipeSse
 // reports via onResult. StatusCode is the effective status (200 on clean end,
@@ -84,18 +92,22 @@ type Options struct {
 // EmptyOutput reports whether an SSE stream produced no real data event.
 // TokensIn/Out and the cache fields are the token totals seen in the stream.
 type Result struct {
-	StatusCode   int
-	DurationMs   int64
-	Chunks       int
-	Error        string
-	EmptyOutput  bool
-	CanRetry     bool
-	SawReasoning bool
-	TokensIn     int
-	TokensOut    int
-	CacheRead    int
-	CacheWrite   int
-	Reasoning    int
+	FirstOutputMs       *int64
+	Interrupted         bool
+	terminalWriteFailed bool
+	StatusCode          int
+	DurationMs          int64
+	Chunks              int
+	Error               string
+	EmptyOutput         bool
+	CanRetry            bool
+	RetryDeniedReason   string
+	SawReasoning        bool
+	TokensIn            int
+	TokensOut           int
+	CacheRead           int
+	CacheWrite          int
+	Reasoning           int
 }
 
 // frame is a unit of output handed to the single-writer OUTPUT goroutine.
@@ -103,6 +115,7 @@ type Result struct {
 // error frame); client_disconnected is special-cased to skip error/EOM writes.
 type frame struct {
 	data           []byte
+	usefulOutput   bool
 	isKeepalive    bool
 	done           bool
 	reason         string
@@ -119,7 +132,9 @@ type closeTracked struct {
 }
 
 func (c *closeTracked) Close() error {
-	c.closed.Store(true)
+	if c.closed.Swap(true) {
+		return nil
+	}
 	return c.ReadCloser.Close()
 }
 
@@ -131,6 +146,11 @@ type readRes struct {
 // PumpSSE streams upBody into w according to Options, blocking until the
 // stream ends. It is synchronous and returns the final Result.
 func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o Options) Result {
+	classifier := NewFrameClassifier(nil, o.LogDebug)
+	now := o.now
+	if now == nil {
+		now = time.Now
+	}
 	if o.KeepaliveInterval <= 0 {
 		o.KeepaliveInterval = defaultKeepaliveInterval
 	}
@@ -140,7 +160,10 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 	if o.LogDebug == nil {
 		o.LogDebug = func(string, ...any) {}
 	}
-	reqStart := time.Now()
+	reqStart := o.RequestStart
+	if reqStart.IsZero() {
+		reqStart = now()
+	}
 
 	frameCh := make(chan frame, 8)
 	resultCh := make(chan Result, 1)
@@ -157,27 +180,51 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 	defer close(stop)
 
 	body := &closeTracked{ReadCloser: upBody}
+	defer body.Close()
 	var (
 		lastChunkAt   atomic.Int64
 		sawData       atomic.Bool
 		sawOutput     atomic.Bool
 		idleTriggered atomic.Bool
 	)
-	lastChunkAt.Store(time.Now().UnixNano())
+	lastChunkAt.Store(now().UnixNano())
 
-	durMS := func() int64 { return time.Since(reqStart).Milliseconds() }
+	durMS := func() int64 { return now().Sub(reqStart).Milliseconds() }
 
 	// finish sends the terminal done frame. Called exactly once per stream.
 	// If OUTPUT already died (client write failure), it has delivered its own
 	// Result; skip the send instead of blocking on a channel nobody reads.
 	finish := func(res Result, reason string, sawMessageStop bool) {
+		if reason != "client_disconnected" {
+			switch {
+			case classifier.terminalError != "":
+				res.StatusCode, res.Error, reason = 502, classifier.terminalError, ""
+				res.EmptyOutput, res.CanRetry = false, false
+			case res.Error == "upstream_ended_mid_frame":
+				sawMessageStop = false
+			case o.Responses && sawMessageStop && (classifier.responseCompleted || classifier.generatedOutput) && !res.EmptyOutput:
+				res.StatusCode, res.Error, reason = 200, "", ""
+				res.EmptyOutput, res.CanRetry = false, false
+			}
+			if res.EmptyOutput {
+				res.StatusCode, res.Error = 502, "empty_stream"
+			}
+		}
+		if !res.CanRetry {
+			o.Log(fmt.Sprintf("%d (stream ended, %dms, %d chunks%s)", res.StatusCode, res.DurationMs, res.Chunks,
+				formatTokenMetrics(res.TokensIn, res.TokensOut, res.CacheRead, res.Reasoning)))
+		}
 		select {
 		case frameCh <- frame{done: true, reason: reason, sawMessageStop: sawMessageStop, result: res}:
 		case <-outDone:
 		}
 	}
 
-	classifier := NewFrameClassifier(nil, o.LogDebug)
+	canReplay := o.RetryOnZeroOutput
+	// When capacity is already exhausted, keep pre-output lifecycle events
+	// buffered until the stream proves whether it has useful output. This lets
+	// the handler emit an HTTP 502 if replay would have been eligible.
+	holdPreOutput := o.RetryOnZeroOutput || o.RetryDeniedReason != ""
 	// addTokens fills the token fields of a Result from the classifier; every
 	// terminal path runs after the classifier saw the final frames.
 	addTokens := func(res *Result) {
@@ -205,6 +252,7 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 		if writeDeadline <= 0 {
 			writeDeadline = 30 * time.Second // sane cap for zero-config callers
 		}
+		var firstOutput *int64
 		writeFrame := func(p []byte) error {
 			_ = rc.SetWriteDeadline(time.Now().Add(writeDeadline))
 			if _, err := w.Write(p); err != nil {
@@ -216,10 +264,31 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 			select {
 			case f := <-frameCh:
 				if f.done {
-					if f.reason != "" && o.IsSSE && !f.sawMessageStop && f.reason != "client_disconnected" && !f.result.CanRetry {
-						_ = writeFrame([]byte(SSEErrorFrame(o.Format, f.reason)))
-						_ = writeFrame([]byte(AbnormalFinish(o.Format)))
+					if f.result.RetryDeniedReason != "" && o.OnRetryDenied != nil {
+						o.OnRetryDenied()
 					}
+					switch f.reason {
+					case "upstream_stream_error", "upstream_closed", "upstream_ended_mid_frame", "truncated_stream", "sse_idle_timeout", "sse_frame_too_large":
+						f.result.Interrupted = firstOutput != nil
+					}
+					if f.reason != "" && o.IsSSE && !f.sawMessageStop && f.reason != "client_disconnected" && !f.result.CanRetry {
+						var err error
+						if o.Responses {
+							err = writeFrame([]byte("\n\nevent: error\ndata: " + jsonString(map[string]string{
+								"type": "error", "code": "proxy_error", "message": f.reason,
+							}) + "\n\n"))
+						} else {
+							err = writeFrame([]byte(SSEErrorFrame(o.Format, f.reason)))
+							if err == nil && f.reason != "truncated_stream" {
+								err = writeFrame([]byte(AbnormalFinish(o.Format)))
+							}
+						}
+						if err != nil {
+							f.result.terminalWriteFailed = true
+							o.Log(fmt.Sprintf("SSE terminal write failed: %v", err))
+						}
+					}
+					f.result.FirstOutputMs = firstOutput
 					resultCh <- f.result
 					return
 				}
@@ -240,8 +309,12 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 					cancelStream()
 					// The reader may still be classifying, so token totals are not read
 					// here; the reader's own finish paths populate them race-free.
-					resultCh <- Result{StatusCode: http.StatusBadGateway, DurationMs: durMS(), Error: "client_write_failed"}
+					resultCh <- Result{StatusCode: http.StatusBadGateway, DurationMs: durMS(), Error: "client_write_failed", FirstOutputMs: firstOutput}
 					return
+				}
+				if f.usefulOutput && firstOutput == nil {
+					elapsed := durMS()
+					firstOutput = &elapsed
 				}
 			case <-stop:
 				return
@@ -250,59 +323,31 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 	}()
 
 	thinkStripper := NewThinkStripper()
-	var openaiPending []byte
+	var filters textFilters
+	var frames sseFrames
 	var preOutputBuf []byte
 	chunkCount := 0
 
-	// filterOpenAI ports stream.mjs l.308-341 verbatim: bare
-	// `data: null` / `data:null` / `data:` keepalive frames are dropped at
-	// frame level. An incomplete frame tail (no trailing \n\n) is held back so
-	// frames split across TCP chunks are still filtered; all other bytes pass
-	// through untouched.
-	filterOpenAI := func(chunk []byte) []byte {
-		var combined []byte
-		if len(openaiPending) > 0 {
-			combined = append(append([]byte(nil), openaiPending...), chunk...)
-			openaiPending = nil
-		} else {
-			combined = chunk
-		}
-		lastIdx := bytes.LastIndex(combined, []byte("\n\n"))
-		if lastIdx == -1 {
-			openaiPending = append([]byte(nil), combined...)
-			return nil
-		}
-		readyEnd := lastIdx + 2
-		ready := combined[:readyEnd]
-		openaiPending = append([]byte(nil), combined[readyEnd:]...)
-		hasBadFrame := bytes.Contains(ready, []byte("data: null")) ||
-			bytes.Contains(ready, []byte("data:null")) ||
-			bytes.Contains(ready, []byte("data:\n"))
-		if hasBadFrame {
-			readyText := string(ready)
-			lines := strings.Split(readyText, "\n")
-			kept := lines[:0]
-			for _, line := range lines {
-				t := strings.TrimSpace(line)
-				if t != "data: null" && t != "data:null" && t != "data:" {
-					kept = append(kept, line)
-				}
-			}
-			cleaned := strings.Join(kept, "\n")
-			if cleaned != readyText {
-				o.LogDebug("dropped invalid data: keepalive frame(s), %d -> %d bytes", len(ready), len(cleaned))
-				return []byte(cleaned)
-			}
-			return ready
-		}
-		return ready
-	}
-
 	// handleCleanEnd: upstream returned io.EOF (stream.mjs 'end' handler).
 	handleCleanEnd := func() {
-		classifier.Flush()
-		forward, unterminated := thinkStripper.Flush()
-		if unterminated {
+		pendingText := bytes.TrimSpace(frames.pending)
+		if o.IsSSE && o.Format == StreamOpenAI && o.StripThinkingTags &&
+			len(frames.pending) > 0 && !bytes.HasPrefix(pendingText, []byte("data:")) &&
+			!bytes.HasPrefix(pendingText, []byte("event:")) {
+			legacyText := thinkStripper.Process(frames.pending)
+			frames.pending = nil
+			if tail, unterminated := thinkStripper.Flush(); unterminated {
+				frames.pending = nil
+				res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "upstream_ended_mid_frame"}
+				addTokens(&res)
+				finish(res, res.Error, classifier.SawMessageStop())
+				return
+			} else if len(tail) > 0 {
+				legacyText = append(legacyText, tail...)
+			}
+			frames.pending = legacyText
+		}
+		if thinkStripper.Unterminated() || filters.Unterminated() {
 			// Withheld bytes were never forwarded: silent 200 would be
 			// truncation. Surface as a 502 with an error frame (l.368-375).
 			o.Log(fmt.Sprintf("UPSTREAM ENDED MID-SPAN (unterminated thinking tag, %d chunks)", chunkCount))
@@ -311,15 +356,35 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 			finish(res, "upstream_ended_mid_frame", classifier.SawMessageStop())
 			return
 		}
-		// Forward a legitimate trailing tag prefix and any OpenAI tail frame
-		// so no bytes are lost (verbatim-streaming contract, l.376-391).
+		// Preserve legacy unframed output.
+		// An unfinished SSE event cannot be delivered to the client.
 		empty := o.IsSSE && !classifier.SawDataEvent()
-		if o.RetryOnZeroOutput && empty && !classifier.SawMessageStop() {
+		if o.Responses {
+			empty = !classifier.generatedOutput && !classifier.responseCompleted && len(frames.pending) == 0 &&
+				(classifier.SawMessageStop() || !classifier.SawOutput())
+		} else if o.IsSSE && o.Format == StreamOpenAI && (classifier.SawMessageStop() || classifier.chatCompleted()) {
+			empty = !classifier.generatedOutput
+		} else if o.IsSSE && o.Format == StreamAnthropic && classifier.anthropicActivity && classifier.SawMessageStop() {
+			empty = !classifier.generatedOutput
+		}
+		if empty && !classifier.SawMessageStop() && (canReplay || (holdPreOutput && o.RetryDeniedReason != "")) {
 			preOutputBuf = nil
-			o.Log(fmt.Sprintf("EMPTY SSE STREAM (%d chunks), eligible for retry", chunkCount))
-			res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, EmptyOutput: true, CanRetry: true, Error: "empty_stream"}
+			canRetry := canReplay
+			if canRetry {
+				o.Log(fmt.Sprintf("EMPTY SSE STREAM (%d chunks), eligible for retry", chunkCount))
+			} else {
+				o.Log(fmt.Sprintf("EMPTY SSE STREAM (%d chunks), retry suppressed: %s", chunkCount, o.RetryDeniedReason))
+			}
+			res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, EmptyOutput: true, CanRetry: canRetry, Error: "empty_stream"}
+			if !canRetry {
+				res.RetryDeniedReason = o.RetryDeniedReason
+			}
 			addTokens(&res)
-			finish(res, "", classifier.SawMessageStop())
+			reason := ""
+			if !canRetry {
+				reason = res.Error
+			}
+			finish(res, reason, classifier.SawMessageStop())
 			return
 		}
 		var pend []byte
@@ -327,12 +392,13 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 			pend = append(pend, preOutputBuf...)
 			preOutputBuf = nil
 		}
-		if len(forward) > 0 {
-			pend = append(pend, forward...)
-		}
-		if len(openaiPending) > 0 {
-			pend = append(pend, openaiPending...)
-			openaiPending = nil
+		pendingData := bytes.TrimSpace(frames.pending)
+		partialFrame := len(pendingData) > 0 &&
+			(o.Responses || classifier.SawDataEvent() || bytes.HasPrefix(pendingData, []byte("data:")) ||
+				bytes.HasPrefix(pendingData, []byte("event:")))
+		if len(frames.pending) > 0 && !o.Responses && !partialFrame {
+			pend = append(pend, frames.pending...)
+			frames.pending = nil
 		}
 		if len(pend) > 0 {
 			select {
@@ -345,19 +411,43 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 			o.Log(fmt.Sprintf("EMPTY SSE STREAM (%d chunks)", chunkCount))
 		}
 		res := Result{StatusCode: 200, DurationMs: durMS(), Chunks: chunkCount, EmptyOutput: empty}
+		reason := ""
+		if o.Responses && !classifier.SawMessageStop() {
+			reason = "upstream_closed"
+			if empty {
+				reason = "empty_stream"
+			}
+			res.StatusCode, res.Error = 502, reason
+		} else if o.IsSSE && !classifier.SawMessageStop() &&
+			(partialFrame || (o.Format == StreamAnthropic && classifier.anthropicActivity) ||
+				(o.Format == StreamOpenAI && len(classifier.chatChoices) > 0 && !classifier.chatCompleted())) {
+			reason = "truncated_stream"
+			res.StatusCode, res.Error = 502, reason
+			res.EmptyOutput = false
+		}
 		addTokens(&res)
-		o.Log(fmt.Sprintf("200 (stream complete, %dms, %d chunks%s)", durMS(), chunkCount, formatTokenMetrics(res.TokensIn, res.TokensOut, res.CacheRead, res.Reasoning)))
-		finish(res, "", classifier.SawMessageStop())
+		finish(res, reason, classifier.SawMessageStop())
 	}
 
 	// handleStreamError: non-EOF read error (stream.mjs 'error' handler).
 	handleStreamError := func(err error) {
-		classifier.Flush()
-		openaiPending = nil
+
+		if len(frames.pending) != 0 && !o.Responses && !classifier.SawMessageStop() {
+			res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "truncated_stream"}
+			addTokens(&res)
+			finish(res, res.Error, false)
+			return
+		}
+		partial := len(frames.pending) != 0
+		frames.pending = nil
 		o.Log(fmt.Sprintf("UPSTREAM STREAM ERROR: %s", err))
-		canRetry := o.RetryOnZeroOutput && !classifier.SawOutput() && !classifier.SawMessageStop() &&
+		retryEligible := !partial && !thinkStripper.Unterminated() && !filters.Unterminated() && !classifier.SawOutput() && !classifier.SawMessageStop() &&
 			(IsSocketDropError(err.Error()) || IsSocketDropError(transportMessage(err)))
+		canRetry := canReplay && retryEligible
 		res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: err.Error(), CanRetry: canRetry}
+		if !canRetry && holdPreOutput && retryEligible && o.RetryDeniedReason != "" {
+			res.RetryDeniedReason = o.RetryDeniedReason
+		}
 		addTokens(&res)
 		finish(res, "upstream_stream_error", classifier.SawMessageStop())
 	}
@@ -365,11 +455,22 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 	// handleUpstreamClosed: body closed / truncated before a clean end
 	// (stream.mjs 'close' handler, connection terminated prematurely).
 	handleUpstreamClosed := func() {
-		classifier.Flush()
-		openaiPending = nil
+
+		if len(frames.pending) != 0 && !o.Responses && !classifier.SawMessageStop() {
+			res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "truncated_stream"}
+			addTokens(&res)
+			finish(res, res.Error, false)
+			return
+		}
+		partial := len(frames.pending) != 0
+		frames.pending = nil
 		o.Log(fmt.Sprintf("UPSTREAM CLOSED (connection terminated prematurely, %dms, %d chunks)", durMS(), chunkCount))
-		canRetry := o.RetryOnZeroOutput && !classifier.SawOutput() && !classifier.SawMessageStop()
+		retryEligible := !partial && !thinkStripper.Unterminated() && !filters.Unterminated() && !classifier.SawOutput() && !classifier.SawMessageStop()
+		canRetry := canReplay && retryEligible
 		res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "upstream_closed", CanRetry: canRetry}
+		if !canRetry && holdPreOutput && retryEligible && o.RetryDeniedReason != "" {
+			res.RetryDeniedReason = o.RetryDeniedReason
+		}
 		addTokens(&res)
 		finish(res, "upstream_closed", classifier.SawMessageStop())
 	}
@@ -384,11 +485,7 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 			finish(res, "sse_idle_timeout", classifier.SawMessageStop())
 			return
 		}
-		cancelElapsedBase := o.RequestStart
-		if cancelElapsedBase.IsZero() {
-			cancelElapsedBase = reqStart
-		}
-		o.Log(fmt.Sprintf("CLIENT CANCELED (elapsed=%dms)", time.Since(cancelElapsedBase).Milliseconds()))
+		o.Log(fmt.Sprintf("CLIENT CANCELED (elapsed=%dms)", durMS()))
 		res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "client_disconnected"}
 		addTokens(&res)
 		finish(res, "client_disconnected", classifier.SawMessageStop())
@@ -414,30 +511,53 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 				// (the transport may coalesce the final chunk with the clean
 				// end). Process the data before handling the terminal error,
 				// mirroring Node's separate 'data' then 'end' events.
-				if rr.n > 0 {
-					chunkCount++
+				if rr.n > 0 || (o.IsSSE && rr.err != nil) {
+					if rr.n > 0 {
+						chunkCount++
+					}
 					chunk := buff[:rr.n]
 					out := chunk
-					if o.IsSSE && o.Format == StreamOpenAI {
-						if o.StripThinkingTags {
-							out = thinkStripper.Process(out)
-						}
-						out = filterOpenAI(out)
-					}
 					if o.IsSSE {
+						var tooLarge bool
+						out, tooLarge = frames.consume(out, rr.err != nil, o.Format == StreamOpenAI)
+						if o.Format == StreamOpenAI && o.StripThinkingTags {
+							out = stripChatTextFrames(out, &filters)
+							if rr.err == io.EOF {
+								tail := filters.flush([]byte("\n\n"))
+								if len(tail) > 0 {
+									out = append(out, tail...)
+								}
+							}
+						}
 						classifier.Analyze(out)
+						if classifier.replayUnsafe {
+							canReplay = false
+							holdPreOutput = false
+						}
+						if filters.rejectedTerminal != nil {
+							classifier.AnalyzeUsage(filters.rejectedTerminal)
+						}
+						if classifier.frameTooLarge || tooLarge {
+							_ = body.Close()
+							res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "sse_frame_too_large"}
+							addTokens(&res)
+							finish(res, res.Error, classifier.SawMessageStop())
+							return
+						}
 						sawData.Store(classifier.SawDataEvent())
-						sawOutput.Store(classifier.SawOutput())
 					}
-					lastChunkAt.Store(time.Now().UnixNano())
+					lastChunkAt.Store(now().UnixNano())
 					o.LogDebug("CHUNK #%d %db, elapsed %dms", chunkCount, rr.n, durMS())
 					if len(out) > 0 {
-						if o.RetryOnZeroOutput && !classifier.SawOutput() {
+						if holdPreOutput && !classifier.replayUnsafe && !classifier.SawOutput() && !classifier.SawMessageStop() &&
+							len(preOutputBuf)+len(out) <= maxSSEPreludeBytes {
 							// Hold pre-output lifecycle frames (e.g. response.created)
 							// until real output arrives so deferredHeadWriter stays
 							// un-flushed if we need to retry on a fresh connection.
 							preOutputBuf = append(preOutputBuf, out...)
 						} else {
+							canReplay = false
+							holdPreOutput = false
 							if len(preOutputBuf) > 0 {
 								combined := make([]byte, 0, len(preOutputBuf)+len(out))
 								combined = append(combined, preOutputBuf...)
@@ -450,13 +570,22 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 							// write failure) the send must yield so the watchdog's
 							// cancelStream can actually terminate the stream.
 							select {
-							case frameCh <- frame{data: append([]byte(nil), out...)}:
+							case frameCh <- frame{data: append([]byte(nil), out...), usefulOutput: classifier.usefulOutput}:
+								sawOutput.Store(true)
 							case <-streamCtx.Done():
 								handleCtxCancel()
 								return
 							}
 						}
 					}
+				}
+				if filters.rejectedTerminal != nil {
+					// Terminate on this read even if the transport stays open
+					// or sends a separate [DONE] later.
+					res := Result{StatusCode: 502, DurationMs: durMS(), Chunks: chunkCount, Error: "upstream_ended_mid_frame"}
+					addTokens(&res)
+					finish(res, res.Error, false)
+					return
 				}
 				if rr.err != nil {
 					switch {
@@ -494,7 +623,7 @@ func PumpSSE(ctx context.Context, w http.ResponseWriter, upBody io.ReadCloser, o
 				case <-streamCtx.Done():
 					return
 				case <-t.C:
-					if o.RetryOnZeroOutput && !sawOutput.Load() {
+					if (o.RetryOnZeroOutput || o.RetryDeniedReason != "") && !sawOutput.Load() {
 						continue
 					}
 					select {

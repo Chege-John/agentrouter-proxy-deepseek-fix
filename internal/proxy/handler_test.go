@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,6 +114,222 @@ func TestHandlerNonSSE200(t *testing.T) {
 	if stats[0].Requests != 1 || stats[0].Successes != 1 || stats[0].Failures != 0 {
 		t.Errorf("stats = %+v, want requests=1 successes=1", stats[0])
 	}
+}
+
+func TestHandlerTruncatedNonStreamingResponse(t *testing.T) {
+	var calls atomic.Int32
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "1000")
+		_, _ = io.WriteString(w, `{"partial":`)
+		w.(http.Flusher).Flush()
+	}))
+	h, _, _, _, recorder := testHandler(cfg)
+	downstream := httptest.NewServer(http.HandlerFunc(h.ServeProxy))
+	defer downstream.Close()
+
+	resp, err := downstream.Client().Post(downstream.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m1"}`))
+	if err == nil {
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("client received a clean response for a truncated upstream body")
+	}
+	downstream.Close()
+	stats := recorder.Snapshot()
+	if len(stats) != 1 || stats[0].Successes != 0 || stats[0].Failures != 1 || calls.Load() != 1 {
+		t.Fatalf("stats = %+v, upstream calls = %d", stats, calls.Load())
+	}
+	h.assertActive(t, 0)
+}
+
+func TestHandlerLargeErrorPassthrough(t *testing.T) {
+	body := strings.Repeat("x", maxUpstreamErrorBytes+1) + "end"
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, body)
+	}))
+	h, _, _, _, _ := testHandler(cfg)
+	rec := proxyRequest(t, h, http.MethodPost, "/v1/chat/completions", `{"model":"m1"}`, nil)
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != body {
+		t.Fatalf("status = %d, body length = %d, want 400 and %d bytes", rec.Code, rec.Body.Len(), len(body))
+	}
+}
+
+func TestHandlerOversizedErrorDoesNotRetry(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusMethodNotAllowed, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			body := strings.Repeat("x", maxUpstreamErrorBytes+1) + "end"
+			cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			}))
+			h, _, breaker, health, _ := testHandler(cfg)
+			rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1"}`, nil)
+			if rec.Code != status || rec.Body.String() != body || calls.Load() != 1 ||
+				breaker.ConsecutiveFails() != 0 || !health.IsHealthy("m1") {
+				t.Fatalf("status=%d bytes=%d calls=%d breaker=%d healthy=%t", rec.Code, rec.Body.Len(),
+					calls.Load(), breaker.ConsecutiveFails(), health.IsHealthy("m1"))
+			}
+		})
+	}
+}
+
+func TestHandlerFixedLengthInterruptedSSE(t *testing.T) {
+	partial := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, partial)
+	}))
+	h, _, breaker, _, _ := testHandler(cfg)
+	breaker.RecordFailure()
+	server := httptest.NewServer(http.HandlerFunc(h.ServeProxy))
+	defer server.Close()
+	resp, err := server.Client().Post(server.URL+"/v1/responses", "application/json",
+		strings.NewReader(`{"model":"m1","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || !strings.HasPrefix(string(data), partial) || !strings.Contains(string(data), "event: error") {
+		t.Fatalf("body = %q, error = %v", data, err)
+	}
+	if breaker.ConsecutiveFails() != 1 {
+		t.Fatalf("incomplete response reset the breaker, failures = %d", breaker.ConsecutiveFails())
+	}
+}
+
+func TestHandlerStreamingResponseAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, contentType, body, lastError string
+		success, empty                           bool
+	}{
+		{"JSON fallback", "/v1/responses", "application/json; charset=utf-8", `{"id":"resp_ok","status":"completed","output":[]}`, "", true, false},
+		{"multiline completion", "/v1/responses", "text/event-stream", "data: {\"type\":\ndata: \"response.completed\", \"error\":\ndata: null\ndata: }\n\n", "", true, false},
+		{"Anthropic error", "/v1/messages", "text/event-stream", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n", "error", false, false},
+		{"Chat error before DONE", "/v1/chat/completions", "text/event-stream", "data: {\"error\":{\"message\":\"overloaded\"}}\n\ndata: [DONE]\n\n", "error", false, false},
+		{"keepalive only", "/v1/chat/completions", "text/event-stream", ": keepalive\n\n", "empty_stream", false, true},
+		{"failed JSON", "/v1/responses", "application/json", `{"object":"response","status":"failed","error":{"message":"failed"}}`, "response.failed", false, false},
+		{"incomplete JSON", "/v1/responses", "application/json", `{"object":"response","status":"incomplete","output":[]}`, "response.incomplete", false, false},
+		{"cancelled JSON", "/v1/responses", "application/json", `{"object":"response","status":"cancelled"}`, "response.cancelled", false, false},
+		{"Chat truncated", "/v1/chat/completions", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[", "truncated_stream", false, false},
+		{"Anthropic truncated", "/v1/messages", "text/event-stream", "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n", "truncated_stream", false, false},
+		{"Chat finish reason only", "/v1/chat/completions", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\"}]}\n\n", "empty_stream", false, true},
+		{"Chat tool call", "/v1/chat/completions", "text/event-stream", "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_1\"}]},\"finish_reason\":\"tool_calls\"}]}\n\n", "", true, false},
+		{"Chat DONE only", "/v1/chat/completions", "text/event-stream", "data: [DONE]\n\n", "empty_stream", false, true},
+		{"Responses metadata then DONE", "/v1/responses", "text/event-stream", "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"content\":[]}}\n\ndata: [DONE]\n\n", "empty_stream", false, true},
+		{"Responses reasoning only", "/v1/responses", "text/event-stream", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\ndata: [DONE]\n\n", "", true, false},
+		{"malformed JSON", "/v1/responses", "application/json", `{"status":"failed",`, "invalid_json_response", false, false},
+		{"oversized JSON", "/v1/responses", "application/json", `{"status":"failed","output":"` + strings.Repeat("x", maxUsageCapture) + `"}`, responseUnverified, false, false},
+		{"Responses initialization then DONE", "/v1/responses", "text/event-stream", "data: {\"type\":\"response.created\"}\n\ndata: [DONE]\n\n", "empty_stream", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			h, _, breaker, _, recorder := testHandler(cfg)
+			h.Logs = logstore.NewStore(2)
+			breaker.RecordFailure()
+			rec := proxyRequest(t, h, http.MethodPost, tc.path, `{"model":"m1","stream":true}`, nil)
+			expectedBody := tc.body
+			if tc.lastError == "truncated_stream" {
+				expectedBody += SSEErrorFrame(StreamFormatForPath(tc.path), tc.lastError)
+			}
+			if tc.name == "Chat truncated" {
+				// Assert that the final partial JSON is never sent or joined to the error.
+				expectedBody = strings.SplitN(tc.body, "\n\n", 2)[0] + "\n\n" +
+					SSEErrorFrame(StreamFormatForPath(tc.path), tc.lastError)
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != expectedBody || calls.Load() != 1 {
+				t.Fatalf("status=%d body=%q calls=%d", rec.Code, rec.Body.String(), calls.Load())
+			}
+			stats := recorder.Snapshot()
+			if len(stats) != 1 {
+				t.Fatalf("stats = %+v", stats)
+			}
+			wantSuccess, wantFailure := 0, 1
+			if tc.success {
+				wantSuccess, wantFailure = 1, 0
+			}
+			s := stats[0]
+			wantRecordedFailure, wantRecordedError := wantFailure, tc.lastError
+			if tc.lastError == responseUnverified {
+				wantRecordedFailure, wantRecordedError = 0, ""
+			}
+			if s.Successes != wantSuccess || s.Failures != wantRecordedFailure || s.LastError != wantRecordedError ||
+				(s.EmptyOutputs == 1) != tc.empty || breaker.ConsecutiveFails() != int64(wantFailure) {
+				t.Fatalf("stats=%+v breaker failures=%d", s, breaker.ConsecutiveFails())
+			}
+			entries := h.Logs.List()
+			wantLevel, wantStatus := logstore.LevelError, http.StatusBadGateway
+			if tc.success {
+				wantLevel, wantStatus = logstore.LevelInfo, http.StatusOK
+			} else if tc.lastError == responseUnverified {
+				wantStatus = http.StatusOK
+			}
+			if len(entries) != 1 || entries[0].Level != wantLevel || entries[0].Status != wantStatus ||
+				entries[0].Error != tc.lastError {
+				t.Fatalf("dashboard entries = %+v", entries)
+			}
+		})
+	}
+}
+
+func TestHandlerConcurrentMixedResponses(t *testing.T) {
+	const concurrency = 16
+	const completed = "data: {\"type\":\"response.completed\"}\n\n"
+	const jsonBody = `{"ok":true}`
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("format") == "sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, completed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, jsonBody)
+	}))
+	h, _, _, _, recorder := testHandler(cfg)
+	server := httptest.NewServer(http.HandlerFunc(h.ServeProxy))
+	defer server.Close()
+	var clients sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < concurrency; i++ {
+		path, expected := "/v1/responses", jsonBody
+		if i%2 == 0 {
+			path, expected = "/v1/responses?format=sse", completed
+		}
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			<-start
+			resp, err := server.Client().Post(server.URL+path, "application/json", strings.NewReader(`{"model":"m1"}`))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK || string(body) != expected {
+				t.Errorf("%s: status = %d, body = %q, error = %v", path, resp.StatusCode, body, err)
+			}
+		}()
+	}
+	close(start)
+	clients.Wait()
+	server.Close()
+	stats := recorder.Snapshot()
+	if len(stats) != 1 || stats[0].Successes != concurrency || stats[0].Failures != 0 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	h.assertActive(t, 0)
 }
 
 // SSE 200: upstream streams events then hangs up; the pump injects an abnormal
@@ -492,6 +709,162 @@ func TestHandlerNon200Passthrough(t *testing.T) {
 	stats := recorder.Snapshot()
 	if len(stats) != 1 || stats[0].Failures != 1 || stats[0].LastError != "http_400" {
 		t.Errorf("stats = %+v", stats)
+	}
+}
+
+type delayedResponseRecorder struct {
+	*httptest.ResponseRecorder
+	delay time.Duration
+}
+
+func (w *delayedResponseRecorder) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestNon200DurationIncludesDownstreamBodyWrite(t *testing.T) {
+	const delay = 35 * time.Millisecond
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":"rate limited"}`)
+	}))
+	h, _, _, _, _ := testHandler(cfg)
+	h.Logs = logstore.NewStore(4)
+	w := &delayedResponseRecorder{ResponseRecorder: httptest.NewRecorder(), delay: delay}
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1"}`))
+	h.ServeProxy(w, r)
+	entries := h.Logs.List()
+	if len(entries) != 1 || entries[0].Status != http.StatusTooManyRequests || entries[0].DurationMs < delay.Milliseconds() {
+		t.Fatalf("duration did not include downstream error body write, entries=%+v", entries)
+	}
+}
+
+type errorDeliveryWriter struct {
+	*httptest.ResponseRecorder
+	fail     bool
+	finished time.Time
+}
+
+func (w *errorDeliveryWriter) Write(p []byte) (int, error) {
+	time.Sleep(10 * time.Millisecond)
+	defer func() { w.finished = time.Now() }()
+	if w.fail {
+		return 0, io.ErrClosedPipe
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestForwardedErrorDelivery(t *testing.T) {
+	for _, status := range []int{400, 403, 405, 429, 503, 413} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			body := "rejected"
+			if status == 413 {
+				body = strings.Repeat("x", maxUpstreamErrorBytes+100)
+			}
+			cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body)
+			}))
+			cfg.MaxRetries = 0
+			for _, fail := range []bool{false, true} {
+				h, _, _, _, _ := testHandler(cfg)
+				h.Logs = logstore.NewStore(4)
+				w := &errorDeliveryWriter{ResponseRecorder: httptest.NewRecorder(), fail: fail}
+				func() {
+					if fail && status == 413 {
+						defer func() {
+							if recover() != http.ErrAbortHandler {
+								t.Fatal("expected oversized write abort")
+							}
+						}()
+					}
+					h.ServeProxy(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"m1"}`)))
+				}()
+				entries := h.Logs.List()
+				if w.Code != status || (!fail && w.Body.String() != body) || len(entries) != 1 {
+					t.Fatalf("wire=%d bytes=%d entries=%+v", w.Code, w.Body.Len(), entries)
+				}
+				e := entries[0]
+				if e.Outcome != "failure" || e.Error != "http_"+strconv.Itoa(status) || e.Status != status || e.ErrorDeliveryFailed != fail || e.Time.Before(w.finished) {
+					t.Fatalf("fail=%v entry=%+v", fail, e)
+				}
+				m := logstore.SummarizePerformance(entries).Models[0]
+				if m.Requests != 1 || m.Failures != 1 || m.ClientFailures != 0 || (m.ErrorDeliveryFailures == 1) != fail || m.SuccessRate == nil || *m.SuccessRate != 0 {
+					t.Fatalf("fail=%v summary=%+v", fail, m)
+				}
+			}
+		})
+	}
+}
+
+func TestGeneratedErrorDelivery(t *testing.T) {
+	for _, status := range []int{0, 400, 403, 405} {
+		for _, fail := range []bool{false, true} {
+			cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if status == 0 {
+					panic(http.ErrAbortHandler)
+				}
+				w.Header().Set("Content-Length", "500")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, "partial")
+			}))
+			cfg.MaxRetries = 0
+			h, _, _, _, _ := testHandler(cfg)
+			h.Logs = logstore.NewStore(4)
+			w := &errorDeliveryWriter{ResponseRecorder: httptest.NewRecorder(), fail: fail}
+			h.ServeProxy(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"m1"}`)))
+			entries := h.Logs.List()
+			if len(entries) != 1 || w.Code != 502 || w.finished.IsZero() {
+				t.Fatalf("status=%d fail=%v wire=%d entries=%+v", status, fail, w.Code, entries)
+			}
+			e := entries[0]
+			if e.Time.Before(w.finished) || e.DurationMs < 10 || e.ErrorDeliveryFailed != fail ||
+				e.Outcome != "failure" || e.Error == "" || (status != 0 && e.Error != "upstream_response_error") {
+				t.Fatalf("status=%d fail=%v entry=%+v", status, fail, e)
+			}
+			m := logstore.SummarizePerformance(entries).Models[0]
+			if m.Requests != 1 || m.Failures != 1 || m.ClientFailures != 0 || (m.ErrorDeliveryFailures == 1) != fail {
+				t.Fatalf("status=%d fail=%v summary=%+v", status, fail, m)
+			}
+		}
+	}
+}
+
+func TestOversizedErrorReadFailure(t *testing.T) {
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2000000")
+		w.WriteHeader(413)
+		_, _ = io.WriteString(w, strings.Repeat("x", maxUpstreamErrorBytes+100))
+	}))
+	h, _, _, _, _ := testHandler(cfg)
+	h.Logs = logstore.NewStore(4)
+	defer func() {
+		if v := recover(); v != http.ErrAbortHandler {
+			t.Fatalf("expected truncated response abort, got %v", v)
+		}
+		entries := h.Logs.List()
+		if len(entries) != 1 || entries[0].Error != "upstream_response_error" || entries[0].Outcome != "failure" {
+			t.Fatalf("entries=%+v", entries)
+		}
+	}()
+	proxyRequest(t, h, "POST", "/v1/responses", `{"model":"m1"}`, nil)
+}
+
+func TestGenerationNoContentIsUnverified(t *testing.T) {
+	cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	h, _, _, _, _ := testHandler(cfg)
+	h.Logs = logstore.NewStore(4)
+	proxyRequest(t, h, http.MethodPost, "/v1/chat/completions", `{"model":"m1"}`, nil)
+	entries := h.Logs.List()
+	if len(entries) != 1 || entries[0].Outcome != "unverified" {
+		t.Fatalf("204 generation response should be unverified, entries=%+v", entries)
+	}
+	summary := logstore.SummarizePerformance(entries)
+	if len(summary.Models) != 1 || summary.Models[0].SuccessRate != nil || summary.Models[0].Unverified != 1 {
+		t.Fatalf("204 generation response affected success rate: %+v", summary)
 	}
 }
 
@@ -1088,6 +1461,69 @@ func TestHandlerSessionAffinityHeadersForwarded(t *testing.T) {
 }
 
 func TestHandlerResponsesFirstByteAndStreamRecovery(t *testing.T) {
+	t.Run("usage on lifecycle event prevents replay", func(t *testing.T) {
+		for _, usage := range []string{
+			`{"output_tokens":7}`,
+			`{"output_tokens_details":{"reasoning_tokens":3}}`,
+		} {
+			t.Run(usage, func(t *testing.T) {
+				var calls atomic.Int32
+				event := "data: {\"type\":\"response.in_progress\",\"response\":{\"usage\":" + usage + "}}\n\n"
+				cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Content-Length", "1000")
+					_, _ = io.WriteString(w, event)
+					w.(http.Flusher).Flush()
+				}))
+				h, _, _, _, recorder := testHandler(cfg)
+				rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true}`, nil)
+				stats := recorder.Snapshot()
+				if calls.Load() != 1 || !strings.HasPrefix(rec.Body.String(), event) ||
+					!strings.Contains(rec.Body.String(), "event: error") ||
+					len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+					t.Fatalf("calls=%d body=%q stats=%+v", calls.Load(), rec.Body.String(), stats)
+				}
+			})
+		}
+	})
+	t.Run("clean EOF before output retries once and records only final failure", func(t *testing.T) {
+		var calls atomic.Int32
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\"}\n\n")
+		}))
+		h, _, _, _, recorder := testHandler(cfg)
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true,"input":"hi"}`, nil)
+		stats := recorder.Snapshot()
+		if calls.Load() != 2 || len(stats) != 1 || stats[0].Failures != 1 || stats[0].Successes != 0 {
+			t.Fatalf("upstream calls = %d, stats = %+v", calls.Load(), stats)
+		}
+		if body := rec.Body.String(); !strings.Contains(body, "empty_stream") ||
+			strings.Count(body, `"response.created"`) != 1 || strings.Contains(body, "[DONE]") {
+			t.Fatalf("unexpected response %q", body)
+		}
+		h.assertActive(t, 0)
+	})
+
+	t.Run("explicit failure is forwarded once without replay", func(t *testing.T) {
+		var calls atomic.Int32
+		event := "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
+		cfg := testUpstream(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, event)
+		}))
+		h, _, _, _, recorder := testHandler(cfg)
+		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true,"input":"hi"}`, nil)
+		stats := recorder.Snapshot()
+		if calls.Load() != 1 || rec.Body.String() != event || len(stats) != 1 ||
+			stats[0].Failures != 1 || stats[0].Successes != 0 || stats[0].LastError != "response.failed" {
+			t.Fatalf("upstream calls = %d, body = %q, stats = %+v", calls.Load(), rec.Body.String(), stats)
+		}
+	})
+
 	t.Run("pre-header socket drop retries once on fresh connection without breaker penalty", func(t *testing.T) {
 		var calls atomic.Int64
 		var remoteAddrs [2]string
@@ -1156,6 +1592,7 @@ func TestHandlerResponsesFirstByteAndStreamRecovery(t *testing.T) {
 			fl.Flush()
 		}))
 		h, _, breaker, health, _ := testHandler(cfg)
+		h.Logs = logstore.NewStore(4)
 		rec := proxyRequest(t, h, http.MethodPost, "/v1/responses", `{"model":"m1","stream":true,"input":"hi"}`, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
@@ -1169,6 +1606,11 @@ func TestHandlerResponsesFirstByteAndStreamRecovery(t *testing.T) {
 		}
 		if !strings.Contains(body, `"delta":"hello"`) {
 			t.Errorf("missing retried delta in body:\n%s", body)
+		}
+		entries := h.Logs.List()
+		if len(entries) != 1 || entries[0].Attempts != 2 || entries[0].Outcome != "success" ||
+			entries[0].Retries[logstore.RetryStream] != 1 || entries[0].FirstOutputMs == nil {
+			t.Fatalf("unexpected retry telemetry %+v", entries)
 		}
 		if calls.Load() != 2 {
 			t.Errorf("upstream calls = %d, want 2", calls.Load())

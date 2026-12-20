@@ -50,8 +50,8 @@ func TestRecorderAccumulatesAllCounters(t *testing.T) {
 	if s.Requests != 4 {
 		t.Errorf("Requests = %d, want 4", s.Requests)
 	}
-	if s.Successes != 2 { // 200-ok + 200-empty
-		t.Errorf("Successes = %d, want 2", s.Successes)
+	if s.Successes != 1 {
+		t.Errorf("Successes = %d, want 1", s.Successes)
 	}
 	if s.Failures != 3 { // 429, 502, empty
 		t.Errorf("Failures = %d, want 3", s.Failures)

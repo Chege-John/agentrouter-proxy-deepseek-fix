@@ -37,16 +37,19 @@ type Config struct {
 	TargetHost  string `env:"TARGET_HOST" envDefault:"agentrouter.org"`
 	TargetPort  int    `env:"TARGET_PORT" envDefault:"443"`
 
-	RequestTimeoutMs    int `env:"REQUEST_TIMEOUT_MS" envDefault:"300000"`
-	ResponseTimeoutMs   int `env:"RESPONSE_TIMEOUT_MS" envDefault:"150000"`
-	SSEIdleTimeoutMs    int `env:"SSE_IDLE_TIMEOUT_MS" envDefault:"600000"`
-	SSEChunkTimeoutMs   int `env:"SSE_CHUNK_TIMEOUT_MS" envDefault:"30000"`
-	BodyUploadTimeoutMs int `env:"BODY_UPLOAD_TIMEOUT_MS" envDefault:"60000"`
-	SlowResponseMs      int `env:"SLOW_RESPONSE_MS" envDefault:"30000"`
-	WarmupIntervalMs    int `env:"WARMUP_INTERVAL_MS" envDefault:"180000"`
-	DiscoveryIntervalMs int `env:"DISCOVERY_INTERVAL_MS" envDefault:"600000"`
-	MaxRetries          int `env:"MAX_RETRIES" envDefault:"2"`
-	RetryDelayMs        int `env:"RETRY_DELAY_MS" envDefault:"1000"`
+	RequestTimeoutMs    int    `env:"REQUEST_TIMEOUT_MS" envDefault:"300000"`
+	ResponseTimeoutMs   int    `env:"RESPONSE_TIMEOUT_MS" envDefault:"150000"`
+	SSEIdleTimeoutMs    int    `env:"SSE_IDLE_TIMEOUT_MS" envDefault:"600000"`
+	SSEChunkTimeoutMs   int    `env:"SSE_CHUNK_TIMEOUT_MS" envDefault:"30000"`
+	BodyUploadTimeoutMs int    `env:"BODY_UPLOAD_TIMEOUT_MS" envDefault:"60000"`
+	SlowResponseMs      int    `env:"SLOW_RESPONSE_MS" envDefault:"30000"`
+	WarmupIntervalMs    int    `env:"WARMUP_INTERVAL_MS" envDefault:"180000"`
+	DiscoveryIntervalMs int    `env:"DISCOVERY_INTERVAL_MS" envDefault:"600000"`
+	MaxRetries          int    `env:"MAX_RETRIES" envDefault:"2"`
+	RetryDelayMs        int    `env:"RETRY_DELAY_MS" envDefault:"1000"`
+	RetryPolicy         string `env:"RETRY_POLICY" envDefault:"legacy"`
+	RetryBudgetMs       int    `env:"RETRY_BUDGET_MS" envDefault:"180000"`
+	RetryMaxDelayMs     int    `env:"RETRY_MAX_DELAY_MS" envDefault:"10000"`
 
 	RetryOn5xx             bool `env:"RETRY_ON_5XX" envDefault:"false"`
 	StripThinkingTags      bool `env:"STRIP_THINKING_TAGS" envDefault:"true"`
@@ -108,7 +111,19 @@ func (c *Config) Validate() error {
 		{"WARMUP_INTERVAL_MS", "positive integer (ms)", c.WarmupIntervalMs, func() bool { return c.WarmupIntervalMs > 0 }},
 		{"DISCOVERY_INTERVAL_MS", "positive integer (ms)", c.DiscoveryIntervalMs, func() bool { return c.DiscoveryIntervalMs > 0 }},
 		{"MAX_RETRIES", "integer >= 0", c.MaxRetries, func() bool { return c.MaxRetries >= 0 }},
-		{"RETRY_DELAY_MS", "integer >= 0 (ms)", c.RetryDelayMs, func() bool { return c.RetryDelayMs >= 0 }},
+		{"RETRY_DELAY_MS", "integer >= 0 (ms) within time.Duration range", c.RetryDelayMs, func() bool {
+			return c.RetryDelayMs >= 0 && int64(c.RetryDelayMs) <= maxDurationMilliseconds
+		}},
+		{"RETRY_POLICY", `"legacy" or "bounded"`, c.RetryPolicy, func() bool {
+			mode := strings.ToLower(strings.TrimSpace(c.RetryPolicy))
+			return mode == "" || mode == "legacy" || mode == "bounded"
+		}},
+		{"RETRY_BUDGET_MS", "positive integer (ms) within time.Duration range", c.RetryBudgetMs, func() bool {
+			return c.RetryBudgetMs > 0 && int64(c.RetryBudgetMs) <= maxDurationMilliseconds
+		}},
+		{"RETRY_MAX_DELAY_MS", "positive integer (ms) within time.Duration range", c.RetryMaxDelayMs, func() bool {
+			return c.RetryMaxDelayMs > 0 && int64(c.RetryMaxDelayMs) <= maxDurationMilliseconds
+		}},
 		{"MAX_CHAT_TOOL_OUTPUT_BYTES", "integer >= 0 (bytes)", c.MaxChatToolOutputBytes, func() bool { return c.MaxChatToolOutputBytes >= 0 }},
 		{"TARGET_PROTOCOL", "\"http\" or \"https\"", c.TargetProto, func() bool { return c.TargetProto == "http" || c.TargetProto == "https" }},
 		{"LISTEN_ADDRESS", "non-empty IP/hostname", c.ListenAddr, func() bool { return c.ListenAddr != "" }},
@@ -158,6 +173,15 @@ func (c *Config) NormalizedThinkingMode() string {
 	}
 }
 
+// NormalizedRetryPolicy returns the selected policy. Empty values from
+// manually constructed configs preserve legacy behavior.
+func (c *Config) NormalizedRetryPolicy() string {
+	if strings.EqualFold(strings.TrimSpace(c.RetryPolicy), "bounded") {
+		return "bounded"
+	}
+	return "legacy"
+}
+
 // Upstream returns "host:port" for the /health payload.
 func (c *Config) Upstream() string {
 	return net.JoinHostPort(c.TargetHost, strconv.Itoa(c.TargetPort))
@@ -191,9 +215,13 @@ func (c *Config) WarmupInterval() time.Duration { return ms(c.WarmupIntervalMs) 
 func (c *Config) DiscoveryInterval() time.Duration {
 	return ms(c.DiscoveryIntervalMs)
 }
-func (c *Config) RetryDelay() time.Duration { return ms(c.RetryDelayMs) }
+func (c *Config) RetryDelay() time.Duration    { return ms(c.RetryDelayMs) }
+func (c *Config) RetryBudget() time.Duration   { return ms(c.RetryBudgetMs) }
+func (c *Config) RetryMaxDelay() time.Duration { return ms(c.RetryMaxDelayMs) }
 
 func ms(v int) time.Duration { return time.Duration(v) * time.Millisecond }
+
+const maxDurationMilliseconds = int64(^uint64(0)>>1) / int64(time.Millisecond)
 
 // Transport mirrors the Node http.Agent pool (src/config.mjs AGENT):
 // keepAlive, maxSockets 64, maxFreeSockets 16. HTTP/1.1 only, like Node's

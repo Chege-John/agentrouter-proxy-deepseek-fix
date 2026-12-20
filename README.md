@@ -128,7 +128,7 @@ in the proxy — the proxy forwards it untouched.
 
 | **WAF bypass** | Spoofs first-party CLI headers (default **opencode**, configurable via `SPOOF_PROFILE`) and maintains `acw_tc` cookies |
 | **SSE streaming** | Proxies with backpressure and keepalives, handles end of message per format, never cuts a live stream |
-| **Retry logic** | Retries transport errors with exponential backoff, 5xx retry is configurable (`RETRY_ON_5XX`) |
+| **Retry logic** | Legacy retries remain the default; optional bounded mode shares a request retry cap and dispatch budget. 5xx retry is configurable (`RETRY_ON_5XX`) |
 | **Thinking tag stripping** | Removes `<think>...</think>` from OpenAI-format SSE streams, Anthropic thinking blocks pass through (`STRIP_THINKING_TAGS`) |
 | **Reasoning 400 fallback** | Retries DeepSeek "must be passed back" 400s before any bytes reach the client, then retries with thinking disabled (`THINKING_MODE`) |
 | **Model-aware headers** | Sends Anthropic headers for `/v1/messages`, generic headers for `/v1/chat/completions`; header set is profile-aware |
@@ -187,8 +187,11 @@ All values have defaults. Copy `.env.example` to `.env` only if you need to chan
 | `SSE_IDLE_TIMEOUT_MS` | `600000` | Kill stream after no SSE events (dead upstream). OpenAI-format upstreams send no liveness pings, so a genuinely silent reasoning pause near this timeout will be cut. Raise it for long-thinking OpenAI models |
 | `SSE_CHUNK_TIMEOUT_MS` | `30000` | Stall watchdog. Reports slow streams and keeps the connection alive |
 | `BODY_UPLOAD_TIMEOUT_MS` | `60000` | Reject stalled uploads with 408 |
-| `MAX_RETRIES` | `2` | Retry count for transport errors (3 attempts total) |
-| `RETRY_DELAY_MS` | `1000` | Base backoff delay. Actual delay is `RETRY_DELAY_MS × 2^attempt` |
+| `MAX_RETRIES` | `2` | Legacy transport retry count; in bounded mode, shared extra-attempt count across recovery paths |
+| `RETRY_DELAY_MS` | `1000` | Base backoff; legacy uses exponential delay, bounded mode applies jitter |
+| `RETRY_POLICY` | `legacy` | `legacy` preserves existing retry behavior; `bounded` applies one request-wide retry cap |
+| `RETRY_BUDGET_MS` | `180000` | In bounded mode, cutoff for starting another upstream attempt; does not time out an active response or stream |
+| `RETRY_MAX_DELAY_MS` | `10000` | In bounded mode, maximum local backoff and accepted `Retry-After` wait |
 | `RETRY_ON_5XX` | `false` | Also retry on 5xx responses (warning: causes double token billing) |
 | `STRIP_THINKING_TAGS` | `true` | Remove `<think>...</think>` from OpenAI-format SSE text. Anthropic thinking blocks pass through |
 | `MAX_CHAT_TOOL_OUTPUT_BYTES` | `48000` | Deterministically cap oversized `role:"tool"` outputs on `/v1/chat/completions` (head + tail, `0` disables) |
@@ -216,8 +219,15 @@ step, and exposes:
   `auto` mode keeps per-request format auto-detection active.
 - **Logs**: session summary bar (requests/retries, cache hit %, reasoning tokens,
   estimated uncached vs net cost) plus per-request log (`Req KB`, `Tokens in`,
-  `Cached`, `Tokens out`, `Reasoning`, `Attempts`, `Duration`, `Error`) with
+  `Cached`, `Tokens out`, `Reasoning`, `Attempts`, `Duration`, retry causes,
+  retry denial reason, and `Error`) with
   All/Errors filter and live refresh.
+  The recent performance table shows per-model success rates, first output
+  and response latency, retry outcomes and interruptions. It uses up to 500
+  local log entries and resets on restart. Requests sent directly to a
+  provider do not enter this window. First output measures the proxy's first
+  successful flush of useful streamed content. Use the provider console for
+  billing.
 - **Check-in**: run the AgentRouter daily check-in from the UI and see the
   last run output. Requires `CHECKIN_WORKDIR` pointing at the
   `checkin-agentrouter` checkout.
@@ -225,9 +235,9 @@ step, and exposes:
   runtime and optionally set the proxy auth token for the browser session.
 
 Dashboard API endpoints (`/api/status`, `/api/config`, `/api/mode`,
-`/api/logs`, `/api/breaker/reset`, `/api/models/unlock`, `/api/checkin/status`,
-`/api/checkin/run`) require the proxy auth token (Bearer or `X-Proxy-Token`) when
-`PROXY_AUTH_TOKEN` is set.
+`/api/logs`, `/api/performance`, `/api/breaker/reset`, `/api/models/unlock`,
+`/api/checkin/status`, `/api/checkin/run`) require the proxy auth token (Bearer
+or `X-Proxy-Token`) when `PROXY_AUTH_TOKEN` is set.
 
 ## Behavior notes
 
@@ -243,7 +253,24 @@ retry re-sends the full request body to the upstream, so the upstream counts
 tokens for every attempt. If a request is retried once, 9Router will show about 2x the input
 tokens. With `MAX_RETRIES=2`, up to 3x is possible.
 
-WAF cookie retries (403/405) always happen regardless of `RETRY_ON_5XX`.
+In legacy mode, WAF cookie retries (403/405) happen regardless of `RETRY_ON_5XX`.
+
+`RETRY_POLICY=legacy` is the default and preserves the existing independent
+recovery behavior. Set `RETRY_POLICY=bounded` to make `MAX_RETRIES` a shared
+limit across transport, WAF, reasoning fallback, configured 5xx and early
+Responses stream recovery. In bounded mode, `MAX_RETRIES=0` disables every
+additional upstream call. Retries use jittered exponential backoff, stop when
+`RETRY_BUDGET_MS` or the client deadline would be reached, and never shorten a
+valid `Retry-After`; duplicate or over-cap server delays return the upstream
+response immediately. The retry budget is checked immediately before each
+upstream send. Bounded requests return redirects to the caller so a 307 or 308
+cannot silently replay a POST. Responses lifecycle frames with output,
+reasoning, errors, or usage prevent early stream replay, including usage with
+zero output tokens. HTTP 429 is always passed through immediately with its
+headers and body. The budget controls only when another attempt may start, so
+a retry or healthy stream already in progress can finish after it. POST
+retries can repeat upstream work or billing, so 5xx retries remain disabled by
+default.
 
 ### Thinking tag stripping
 
@@ -292,7 +319,8 @@ tool-calling messages. It never logs or alters message content.
 
 With `THINKING_MODE=auto` (the default), when an upstream 400 on
 `/v1/chat/completions` contains `must be passed back`, and **before any stream
-bytes reach the client**, the proxy:
+bytes reach the client**, the proxy follows these steps within the retry limits.
+The messages below appear at debug level.
 
 1. retries the identical body once — log line `REASONING FALLBACK: retry as-is`;
 2. if that also fails, retries once more with `"thinking":{"type":"disabled"}`

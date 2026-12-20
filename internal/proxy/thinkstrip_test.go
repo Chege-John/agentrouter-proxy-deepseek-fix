@@ -2,8 +2,68 @@ package proxy
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
+
+func TestThinkStripperMultipleSpansAcrossChunks(t *testing.T) {
+	wire := "<think>one</think>Hello<think>twomore</think>world"
+	for split := range len(wire) + 1 {
+		if got := run(t, wire[:split], wire[split:]); got != "Helloworld" {
+			t.Fatalf("split at %d returned %q", split, got)
+		}
+	}
+}
+
+func TestThinkStripperBoundsRetainedBytes(t *testing.T) {
+	s := NewThinkStripper()
+	s.Process([]byte("<think>"))
+	chunk := bytes.Repeat([]byte("x"), 32<<10)
+	for range maxSSEFrameBytes/len(chunk) + 1 {
+		if out := s.Process(chunk); len(out) > 0 || s.pendingLen != 0 {
+			t.Fatalf("suppressed chunk yielded %d bytes and retained %d", len(out), s.pendingLen)
+		}
+	}
+	if out := s.Process([]byte("</thin")); len(out) != 0 || s.pendingLen != len("</thin") {
+		t.Fatalf("split closing tag yielded %q and retained %d bytes", out, s.pendingLen)
+	}
+	if out := s.Process([]byte("k>ok")); string(out) != "ok" || s.Unterminated() {
+		t.Fatalf("unexpected output after closing large span: %q", out)
+	}
+}
+
+func FuzzThinkStripperChunkBoundaries(f *testing.F) {
+	f.Add("a<think>one</think>b<think>two</think>c<thi", uint8(1))
+	f.Add("<think>secret</thin", uint8(4))
+	f.Fuzz(func(t *testing.T, wire string, width uint8) {
+		var want strings.Builder
+		remaining := wire
+		var open bool
+		for {
+			before, after, found := strings.Cut(remaining, "<think>")
+			want.WriteString(before)
+			if !found {
+				break
+			}
+			_, remaining, found = strings.Cut(after, "</think>")
+			if !found {
+				open = true
+				break
+			}
+		}
+		var got bytes.Buffer
+		s := NewThinkStripper()
+		step := int(width) + 1
+		for start := 0; start < len(wire); start += step {
+			got.Write(s.Process([]byte(wire[start:min(start+step, len(wire))])))
+		}
+		tail, unterminated := s.Flush()
+		got.Write(tail)
+		if got.String() != want.String() || unterminated != open {
+			t.Fatalf("got (%q, %t), want (%q, %t)", got.String(), unterminated, want.String(), open)
+		}
+	})
+}
 
 // run feeds all chunks through a fresh stripper and concatenates the output.
 func run(t *testing.T, chunks ...string) string {

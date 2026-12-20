@@ -1,10 +1,218 @@
 package proxy
 
 import (
+	"math/rand"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// RetryDenial is a fixed, non-sensitive reason that an otherwise eligible
+// retry was not dispatched.
+type RetryDenial string
+
+const (
+	RetryDeniedAttemptLimit   RetryDenial = "attempt_limit"
+	RetryDeniedElapsedLimit   RetryDenial = "elapsed_limit"
+	RetryDeniedClientDeadline RetryDenial = "client_deadline"
+	RetryDeniedServerDelay    RetryDenial = "server_delay"
+	RetryDeniedCommitted      RetryDenial = "committed"
+)
+
+// BoundedRetryInput contains the complete, request-local state needed to
+// decide whether one additional call may start. RandomInt63n is injectable so
+// delay boundaries can be tested without global state or real sleeps.
+type BoundedRetryInput struct {
+	Now, StartedAt                time.Time
+	CallsStarted, MaxRetries      int
+	Budget, BaseDelay, MaxDelay   time.Duration
+	RetryAfter                    []string
+	ClientDeadline                time.Time
+	Eligible, Committed, Canceled bool
+	RandomInt63n                  func(int64) int64
+}
+
+// BoundedRetryDecision is either a retry and its wait, or a fixed denial
+// reason. An ineligible or canceled candidate has no denial reason.
+type BoundedRetryDecision struct {
+	Retry        bool
+	Delay        time.Duration
+	DeniedReason RetryDenial
+}
+
+// DecideBoundedRetry applies request-wide retry limits without sleeping,
+// logging, mutating state, or performing I/O.
+func DecideBoundedRetry(in BoundedRetryInput) BoundedRetryDecision {
+	if !in.Eligible || in.Canceled {
+		return BoundedRetryDecision{}
+	}
+	if in.Committed {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedCommitted}
+	}
+	if in.MaxRetries < 0 || in.CallsStarted < 1 || in.CallsStarted-1 >= in.MaxRetries {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedAttemptLimit}
+	}
+	if in.Budget <= 0 || in.MaxDelay <= 0 {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedElapsedLimit}
+	}
+
+	index := in.CallsStarted - 1
+	ceiling := boundedRetryCeiling(in.BaseDelay, in.MaxDelay, index)
+	delay := sampleRetryDelay(ceiling, in.RandomInt63n)
+	serverDelay, hasServerDelay, invalidServerDelay := parseRetryAfter(in.RetryAfter, in.Now, in.MaxDelay)
+	if invalidServerDelay {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedServerDelay}
+	}
+	if hasServerDelay && serverDelay > delay {
+		delay = serverDelay
+	}
+	if delay >= remainingRetryBudget(in.Now, in.StartedAt, in.Budget) {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedElapsedLimit}
+	}
+	if !in.ClientDeadline.IsZero() && delay >= in.ClientDeadline.Sub(in.Now) {
+		return BoundedRetryDecision{DeniedReason: RetryDeniedClientDeadline}
+	}
+	return BoundedRetryDecision{Retry: true, Delay: delay}
+}
+
+// CheckBoundedRetryDispatch closes the race between a retry wait/preparation
+// and the next loop iteration. The budget limits dispatch only; it is not
+// attached to the request or stream context.
+func CheckBoundedRetryDispatch(now, startedAt time.Time, budget time.Duration, clientDeadline time.Time) RetryDenial {
+	if budget <= 0 || now.Sub(startedAt) >= budget {
+		return RetryDeniedElapsedLimit
+	}
+	if !clientDeadline.IsZero() && !now.Before(clientDeadline) {
+		return RetryDeniedClientDeadline
+	}
+	return ""
+}
+
+func remainingRetryBudget(now, startedAt time.Time, budget time.Duration) time.Duration {
+	elapsed := now.Sub(startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return budget - elapsed
+}
+
+// boundedRetryCeiling doubles a duration up to max without overflowing and
+// stops after at most the width of a duration, even for huge indexes.
+func boundedRetryCeiling(base, maxDelay time.Duration, index int) time.Duration {
+	if base <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	ceiling := base
+	if ceiling > maxDelay {
+		ceiling = maxDelay
+	}
+	for i := 0; i < index && ceiling < maxDelay; i++ {
+		if ceiling > maxDelay/2 {
+			ceiling = maxDelay
+		} else {
+			ceiling *= 2
+		}
+	}
+	return ceiling
+}
+
+func sampleRetryDelay(ceiling time.Duration, randomInt63n func(int64) int64) time.Duration {
+	if ceiling <= 0 {
+		return 0
+	}
+	upper := ceiling.Milliseconds()
+	lower := (upper + 1) / 2 // ceil(ceiling/2), in whole milliseconds
+	span := upper - lower + 1
+	if randomInt63n == nil {
+		randomInt63n = rand.Int63n
+	}
+	offset := randomInt63n(span)
+	offset %= span
+	if offset < 0 {
+		offset += span
+	}
+	return time.Duration(lower+offset) * time.Millisecond
+}
+
+// parseRetryAfter parses one RFC 7231 Retry-After value. A malformed single
+// value is ignored; duplicates, overflow, and a valid server delay above the
+// configured cap are unsafe to shorten and therefore decline the retry.
+func parseRetryAfter(values []string, now time.Time, maxDelay time.Duration) (time.Duration, bool, bool) {
+	if len(values) == 0 {
+		return 0, false, false
+	}
+	if len(values) != 1 {
+		return 0, false, true
+	}
+	value := strings.TrimSpace(values[0])
+	if value == "" {
+		return 0, false, false
+	}
+
+	var delay time.Duration
+	allDigits := true
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		seconds, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || seconds > uint64((int64(^uint64(0)>>1))/int64(time.Second)) {
+			return 0, false, true
+		}
+		delay = time.Duration(seconds) * time.Second
+	} else if date, err := http.ParseTime(value); err == nil {
+		if date.After(now) {
+			delay = date.Sub(now)
+		}
+	} else {
+		// A comma can be part of a valid HTTP date, so only treat the value as
+		// an ambiguous folded duplicate when both sides of some comma are
+		// independently valid Retry-After values.
+		if hasAmbiguousRetryAfterList(value) {
+			return 0, false, true
+		}
+		return 0, false, false
+	}
+	if delay > maxDelay {
+		return 0, false, true
+	}
+	return delay, true, false
+}
+
+func hasAmbiguousRetryAfterList(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] != ',' {
+			continue
+		}
+		left, right := strings.TrimSpace(value[:i]), strings.TrimSpace(value[i+1:])
+		if retryAfterSyntax(left) && retryAfterSyntax(right) {
+			return true
+		}
+	}
+	return false
+}
+
+func retryAfterSyntax(value string) bool {
+	if value == "" {
+		return false
+	}
+	allDigits := true
+	for _, ch := range value {
+		if ch < '0' || ch > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	_, err := http.ParseTime(value)
+	return err == nil
+}
 
 var socketDropKeywords = []string{
 	"socket hang up",

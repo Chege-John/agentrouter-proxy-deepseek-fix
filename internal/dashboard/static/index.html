@@ -286,6 +286,15 @@ pre {
       <button id="logs-pause">Pause</button>
       <span class="muted" id="logs-updated"></span>
     </div>
+    <h3>Recent model performance</h3>
+    <p class="muted" id="performance-window">Uses the last 500 local log entries. Restarts clear the window.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Model</th><th>Requests</th><th>Success</th><th>First output mean / p95</th>
+          <th>Duration mean / p50 / p95</th><th>Retried / recovered</th><th>Interrupted</th><th>Client and other outcomes</th></tr></thead>
+        <tbody id="performance-body"></tbody>
+      </table>
+    </div>
     <div class="cards" id="logs-summary">
       <div class="card"><div class="k">Requests / Retries</div><div class="v" id="ls-reqs">0 / 0</div></div>
       <div class="card"><div class="k">Tokens In (Cached)</div><div class="v" id="ls-in">0 (0%)</div></div>
@@ -299,7 +308,7 @@ pre {
             <th>Time</th><th>Level</th><th>Path</th><th>Model</th><th>Format</th>
             <th>Status</th><th class="num">Req KB</th><th class="num">Tokens in</th><th class="num">Cached</th>
             <th class="num">Tokens out</th><th class="num">Reasoning</th><th class="num">Att.</th>
-            <th class="num">Duration</th><th>Error</th>
+            <th class="num">Duration</th><th class="num">First output</th><th>Retry reasons</th><th>Retry denied</th><th>Error</th>
           </tr>
         </thead>
         <tbody id="logs-body"></tbody>
@@ -810,18 +819,65 @@ pre {
       '<td class="num">' + (e.tokensOut || 0) + "</td>" +
       '<td class="num">' + (e.reasoning || 0) + "</td>" +
       '<td class="num">' + (e.attempts || 1) + "</td>" +
-      '<td class="num">' + (e.durationMs ? e.durationMs + " ms" : "-") + "</td>" +
-      '<td class="mono err-text">' + esc(e.error || "") + "</td>" +
+      '<td class="num">' + formatMilliseconds(e.durationMs) + "</td>" +
+      '<td class="num">' + formatMilliseconds(e.firstOutputMs) + "</td>" +
+      "<td>" + esc(retryReasons(e.retryReasons)) + "</td>" +
+      "<td>" + esc(e.retryDenied || "") + "</td>" +
+      '<td class="mono err-text">' + esc(e.error || "") + (e.errorDeliveryFailed ? " (delivery failed)" : "") + "</td>" +
       "</tr>";
   }
+  function formatMilliseconds(value) {
+    return typeof value === "number" ? Math.round(value) + " ms" : "—";
+  }
+  function retryReasons(reasons) {
+    return Object.entries(reasons || {}).map(function (pair) {
+      return pair[0].replace(/_/g, " ") + " ×" + pair[1];
+    }).join(", ") || "—";
+  }
+  function latencyCells(latency, median) {
+    if (!latency || !latency.samples) { return "—"; }
+    return formatMilliseconds(latency.meanMs) + (median ? " / " + formatMilliseconds(latency.p50Ms) : "") +
+      " / " + formatMilliseconds(latency.p95Ms) + " (n=" + latency.samples +
+      (latency.samples < 20 ? ", small sample" : "") + ")";
+  }
+  var performancePending = false;
+  async function loadPerformance() {
+    if (performancePending || logsPaused || currentTab !== "logs") { return; }
+    performancePending = true;
+    try {
+      var data = await apiJSON("/api/performance");
+      if (logsPaused || currentTab !== "logs") { return; }
+      $("#performance-window").textContent = data.entries + " of 500 local log entries" +
+        (data.oldest ? " since " + new Date(data.oldest).toLocaleString() : "") +
+        ". Restarts clear the window.";
+      $("#performance-body").innerHTML = data.models.map(function (m) {
+        var success = m.successRate == null ? "—" : (m.successRate * 100).toFixed(1) + "% (" +
+          m.successes + "/" + (m.successes + m.failures) + ")";
+        var cells = [m.model, m.requests + " (" + m.streams + " streams)", success,
+          latencyCells(m.firstOutput, false), latencyCells(m.duration, true),
+          m.retried + " / " + m.recovered + " (" + m.extraAttempts + " extra attempts, " + retryReasons(m.retryReasons) + ")",
+          m.interrupted, m.clientCancelled + " canceled, " + m.clientWriteFailures + " write failures, " + m.unverified + " unverified" +
+          (m.errorDeliveryFailures ? ", " + m.errorDeliveryFailures + " upstream errors also failed delivery" : "")];
+        return "<tr>" + cells.map(function (value) { return "<td>" + esc(String(value)) + "</td>"; }).join("") + "</tr>";
+      }).join("") || '<tr><td colspan="8">No upstream model requests yet.</td></tr>';
+    } catch (e) {
+      if (currentTab === "logs" && !logsPaused) {
+        $("#performance-window").textContent = "Performance summary unavailable.";
+        $("#performance-body").innerHTML = '<tr><td colspan="8">Performance summary unavailable.</td></tr>';
+      }
+    } finally {
+      performancePending = false;
+    }
+  }
   async function loadLogs() {
+    loadPerformance();
     try {
       var data = await apiJSON("/api/logs?level=" + (logsFilter === "error" ? "error" : "all") + "&limit=200");
       setMsg("logs", "");
       var entries = (data && data.entries) ? data.entries : [];
       renderLogsSummary(entries);
       if (!entries.length) {
-        $("#logs-body").innerHTML = '<tr><td colspan="14" class="muted">No entries.</td></tr>';
+        $("#logs-body").innerHTML = '<tr><td colspan="17" class="muted">No entries.</td></tr>';
       } else {
         $("#logs-body").innerHTML = entries.map(logRow).join("");
       }

@@ -31,6 +31,9 @@ func TestLoadDefaults(t *testing.T) {
 	if c.MaxRetries != 2 {
 		t.Errorf("MaxRetries = %d, want 2", c.MaxRetries)
 	}
+	if c.NormalizedRetryPolicy() != "legacy" || c.RetryBudget() != 180*time.Second || c.RetryMaxDelay() != 10*time.Second {
+		t.Errorf("retry defaults = policy:%q budget:%v cap:%v", c.NormalizedRetryPolicy(), c.RetryBudget(), c.RetryMaxDelay())
+	}
 	if c.RetryOn5xx {
 		t.Error("RetryOn5xx default should be false")
 	}
@@ -71,6 +74,9 @@ func TestLoadExplicit(t *testing.T) {
 
 	t.Setenv("LISTEN_PORT", "9000")
 	t.Setenv("MAX_RETRIES", "5")
+	t.Setenv("RETRY_POLICY", "bounded")
+	t.Setenv("RETRY_BUDGET_MS", "45000")
+	t.Setenv("RETRY_MAX_DELAY_MS", "2500")
 	t.Setenv("RETRY_ON_5XX", "true")
 	t.Setenv("STRIP_THINKING_TAGS", "false")
 	t.Setenv("MAX_CHAT_TOOL_OUTPUT_BYTES", "0")
@@ -87,6 +93,9 @@ func TestLoadExplicit(t *testing.T) {
 	}
 	if c.MaxRetries != 5 {
 		t.Errorf("MaxRetries = %d, want 5", c.MaxRetries)
+	}
+	if c.NormalizedRetryPolicy() != "bounded" || c.RetryBudget() != 45*time.Second || c.RetryMaxDelay() != 2500*time.Millisecond {
+		t.Errorf("explicit retry settings = policy:%q budget:%v cap:%v", c.NormalizedRetryPolicy(), c.RetryBudget(), c.RetryMaxDelay())
 	}
 	if !c.RetryOn5xx {
 		t.Error("RetryOn5xx should be true")
@@ -115,11 +124,16 @@ func TestValidate(t *testing.T) {
 		RequestTimeoutMs: 1, ResponseTimeoutMs: 1, SSEIdleTimeoutMs: 1,
 		SSEChunkTimeoutMs: 1, BodyUploadTimeoutMs: 1, SlowResponseMs: 1,
 		WarmupIntervalMs: 1, DiscoveryIntervalMs: 1, MaxRetries: 0,
-		RetryDelayMs: 0,
+		RetryDelayMs: 0, RetryPolicy: "legacy", RetryBudgetMs: 1, RetryMaxDelayMs: 1,
 		ExposureMode: "auto",
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
+	}
+	zeroPolicy := *valid
+	zeroPolicy.RetryPolicy = ""
+	if err := zeroPolicy.Validate(); err != nil {
+		t.Fatalf("zero retry policy should preserve legacy mode: %v", err)
 	}
 
 	cases := []struct {
@@ -140,6 +154,13 @@ func TestValidate(t *testing.T) {
 		{"discovery zero", func(c *Config) { c.DiscoveryIntervalMs = 0 }, "DISCOVERY_INTERVAL_MS"},
 		{"max retries negative", func(c *Config) { c.MaxRetries = -1 }, "MAX_RETRIES"},
 		{"retry delay negative", func(c *Config) { c.RetryDelayMs = -1 }, "RETRY_DELAY_MS"},
+		{"retry delay overflow", func(c *Config) { c.RetryDelayMs = int(maxDurationMilliseconds + 1) }, "RETRY_DELAY_MS"},
+		{"bad retry policy", func(c *Config) { c.RetryPolicy = "aggressive" }, "RETRY_POLICY"},
+		{"retry budget zero", func(c *Config) { c.RetryBudgetMs = 0 }, "RETRY_BUDGET_MS"},
+		{"retry budget overflow", func(c *Config) { c.RetryBudgetMs = int(maxDurationMilliseconds + 1) }, "RETRY_BUDGET_MS"},
+		{"retry max delay zero", func(c *Config) { c.RetryMaxDelayMs = 0 }, "RETRY_MAX_DELAY_MS"},
+		{"retry max delay negative", func(c *Config) { c.RetryMaxDelayMs = -1 }, "RETRY_MAX_DELAY_MS"},
+		{"retry max delay overflow", func(c *Config) { c.RetryMaxDelayMs = int(maxDurationMilliseconds + 1) }, "RETRY_MAX_DELAY_MS"},
 		{"bad protocol", func(c *Config) { c.TargetProto = "ftp" }, "TARGET_PROTOCOL"},
 		{"empty listen address", func(c *Config) { c.ListenAddr = "" }, "LISTEN_ADDRESS"},
 		{"bad exposure mode", func(c *Config) { c.ExposureMode = "weird" }, "EXPOSURE_MODE"},
@@ -190,7 +211,8 @@ func clearEnv(t *testing.T) func() {
 		"LISTEN_PORT", "LISTEN_ADDRESS", "TARGET_PROTOCOL", "TARGET_HOST", "TARGET_PORT",
 		"REQUEST_TIMEOUT_MS", "RESPONSE_TIMEOUT_MS", "SSE_IDLE_TIMEOUT_MS", "SSE_CHUNK_TIMEOUT_MS",
 		"BODY_UPLOAD_TIMEOUT_MS", "SLOW_RESPONSE_MS", "WARMUP_INTERVAL_MS", "DISCOVERY_INTERVAL_MS",
-		"MAX_RETRIES", "RETRY_DELAY_MS", "RETRY_ON_5XX", "STRIP_THINKING_TAGS", "DUMP_400",
+		"MAX_RETRIES", "RETRY_DELAY_MS", "RETRY_POLICY", "RETRY_BUDGET_MS", "RETRY_MAX_DELAY_MS",
+		"RETRY_ON_5XX", "STRIP_THINKING_TAGS", "DUMP_400",
 		"MODELS_CSV", "AR_API_KEY", "INJECT_SYSTEM_PROMPT", "PROXY_AUTH_TOKEN", "LOG_LEVEL",
 		"EXPOSURE_MODE", "CHECKIN_CMD", "CHECKIN_ARGS", "CHECKIN_WORKDIR", "CHECKIN_SCHEDULE",
 		"CHECKIN_RANDOM_WINDOW_START", "CHECKIN_RANDOM_WINDOW_END",

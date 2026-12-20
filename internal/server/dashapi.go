@@ -145,12 +145,20 @@ func (s *Server) handleDashLogs(w http.ResponseWriter, r *http.Request) {
 		if (level == "error" || level == "info") && string(e.Level) != level {
 			continue
 		}
+		e.RetryReasons = e.Retries.Reasons()
 		out = append(out, e)
 		if len(out) >= limit {
 			break
 		}
 	}
 	respondJSON(w, http.StatusOK, map[string]any{"entries": out})
+}
+
+func (s *Server) handleDashPerformance(w http.ResponseWriter, r *http.Request) {
+	if !s.dashAuth(w, r) {
+		return
+	}
+	respondJSON(w, http.StatusOK, logstore.SummarizePerformance(s.logs.List()))
 }
 
 // handleDashBreakerReset serves POST /api/breaker/reset, resetting the circuit breaker.
